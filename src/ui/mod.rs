@@ -27,8 +27,8 @@ use crate::ui::theme::{
 use crate::ui::views::{
     render_downloads, render_explore, render_home, render_library, render_player_overlay,
     render_playlist, render_search, render_settings, sidebar_nav_item, sidebar_playlist_item,
-    ytm_white_pill_btn, DownloadsSubTab, LibrarySubTab, NavTab, PlayerOverlayTab, PlaylistSort,
-    SettingsSubTab, UiIntent, ViewCtx,
+    ytm_white_pill_btn, DownloadsSubTab, LibrarySort, LibrarySubTab, NavTab, PlayerOverlayTab,
+    PlaylistSort, SettingsSubTab, UiIntent, ViewCtx,
 };
 use crate::ytmusic::auth::AuthSession;
 use crate::ytmusic::browser_login::run_interactive_google_login;
@@ -148,6 +148,8 @@ struct YtmApp {
     lyrics_cache: std::collections::HashMap<String, Option<TrackLyrics>>,
     focus_search_next: bool,
     library_subtab: LibrarySubTab,
+    library_sort: LibrarySort,
+    library_sort_menu_open: bool,
     settings_subtab: SettingsSubTab,
     home_loading: bool,
     home_loading_more: bool,
@@ -161,6 +163,8 @@ struct YtmApp {
     active_mood_params: Option<String>,
     explore_loading: bool,
     explore_shelves: Vec<Shelf>,
+    explore_root_shelves: Vec<Shelf>,
+    explore_category_title: Option<String>,
     search_input: String,
     search_filter: SearchFilter,
     search_loading: bool,
@@ -300,7 +304,9 @@ impl YtmApp {
             lyrics_loading: false,
             lyrics_cache: std::collections::HashMap::new(),
             focus_search_next: false,
-            library_subtab: LibrarySubTab::Playlists,
+            library_subtab: LibrarySubTab::All,
+            library_sort: LibrarySort::RecentlyPlayed,
+            library_sort_menu_open: false,
             settings_subtab: SettingsSubTab::Account,
             home_loading: false,
             home_loading_more: false,
@@ -314,6 +320,8 @@ impl YtmApp {
             active_mood_params: None,
             explore_loading: false,
             explore_shelves: Vec::new(),
+            explore_root_shelves: Vec::new(),
+            explore_category_title: None,
             search_input: String::new(),
             search_filter: SearchFilter::All,
             search_loading: false,
@@ -486,11 +494,39 @@ impl YtmApp {
         if self.settings.offline_mode {
             return;
         }
+        self.explore_category_title = None;
         self.explore_loading = true;
         let ytm = self.ytm.clone();
         let tx = self.async_tx.clone();
         self.rt.spawn(async move {
             let res = ytm.get_explore().await;
+            let _ = tx.send(AsyncMsg::ExploreLoaded(res));
+        });
+        self.needs_repaint = true;
+    }
+
+    fn trigger_open_explore_category(
+        &mut self,
+        title: String,
+        browse_id: String,
+        params: Option<String>,
+    ) {
+        if self.settings.offline_mode {
+            self.show_toast("Unavailable while offline");
+            return;
+        }
+        if self.explore_category_title.is_none() && !self.explore_shelves.is_empty() {
+            self.explore_root_shelves = self.explore_shelves.clone();
+        }
+        self.player_overlay_open = false;
+        self.active_tab = NavTab::Explore;
+        self.explore_category_title = Some(title);
+        self.explore_shelves.clear();
+        self.explore_loading = true;
+        let ytm = self.ytm.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            let res = ytm.get_browse_shelves(&browse_id, params.as_deref()).await;
             let _ = tx.send(AsyncMsg::ExploreLoaded(res));
         });
         self.needs_repaint = true;
@@ -1013,6 +1049,9 @@ impl YtmApp {
                 AsyncMsg::ExploreLoaded(res) => {
                     self.explore_loading = false;
                     if let Ok(shelves) = res {
+                        if self.explore_category_title.is_none() {
+                            self.explore_root_shelves = shelves.clone();
+                        }
                         self.explore_shelves = shelves;
                     }
                 }
@@ -1647,6 +1686,20 @@ impl YtmApp {
                 }
                 UiIntent::LoadMoreHome => self.trigger_load_more_home(),
                 UiIntent::RefreshExplore => self.trigger_load_explore(),
+                UiIntent::OpenExploreCategory {
+                    title,
+                    browse_id,
+                    params,
+                } => self.trigger_open_explore_category(title, browse_id, params),
+                UiIntent::BackToExplore => {
+                    self.explore_category_title = None;
+                    if !self.explore_root_shelves.is_empty() {
+                        self.explore_shelves = self.explore_root_shelves.clone();
+                        self.explore_loading = false;
+                    } else {
+                        self.trigger_load_explore();
+                    }
+                }
                 UiIntent::RunSearch { query, filter } => self.trigger_search(query, filter),
                 UiIntent::RefreshLibrary => self.trigger_load_library(),
                 UiIntent::RescanDownloads => {
@@ -2599,14 +2652,21 @@ impl YtmApp {
                     if sidebar_nav_item(ui, Icon::Explore, "Explore", nav_active(NavTab::Explore), self.sidebar_collapsed).clicked() {
                         self.player_overlay_open = false;
                         self.active_tab = NavTab::Explore;
-                        if self.explore_shelves.is_empty() && !self.explore_loading && !self.settings.offline_mode {
+                        if self.explore_category_title.is_some() {
+                            intents.push(UiIntent::BackToExplore);
+                        } else if self.explore_shelves.is_empty() && !self.explore_loading && !self.settings.offline_mode {
                             intents.push(UiIntent::RefreshExplore);
                         }
                     }
                     if sidebar_nav_item(ui, Icon::Library, "Library", nav_active(NavTab::Library), self.sidebar_collapsed).clicked() {
                         self.player_overlay_open = false;
                         self.active_tab = NavTab::Library;
-                        if self.ytm.is_logged_in() && self.library_data.playlists.is_empty() && !self.library_loading {
+                        self.library_subtab = LibrarySubTab::All;
+                        if self.ytm.is_logged_in()
+                            && self.library_data.landing_items.is_empty()
+                            && self.library_data.playlists.is_empty()
+                            && !self.library_loading
+                        {
                             intents.push(UiIntent::RefreshLibrary);
                         }
                     }
@@ -2821,9 +2881,12 @@ impl YtmApp {
                         active_mood: &mut self.active_mood,
                         explore_loading: self.explore_loading,
                         explore_shelves: &self.explore_shelves,
+                        explore_category_title: self.explore_category_title.as_deref(),
                         library_loading: self.library_loading,
                         library_data: &self.library_data,
                         library_subtab: &mut self.library_subtab,
+                        library_sort: &mut self.library_sort,
+                        library_sort_menu_open: &mut self.library_sort_menu_open,
                         playlist_loading: self.playlist_loading,
                         playlist_detail: self.playlist_detail.as_ref(),
                         settings_subtab: &mut self.settings_subtab,
@@ -3164,6 +3227,15 @@ impl YtmApp {
                                                     | ShelfItemKind::Artist { browse_id } => {
                                                         intents.push(UiIntent::OpenBrowse {
                                                             browse_id: browse_id.clone(),
+                                                        });
+                                                    }
+                                                    ShelfItemKind::Category {
+                                                        browse_id, params, ..
+                                                    } => {
+                                                        intents.push(UiIntent::OpenExploreCategory {
+                                                            title: item.title.clone(),
+                                                            browse_id: browse_id.clone(),
+                                                            params: params.clone(),
                                                         });
                                                     }
                                                 }

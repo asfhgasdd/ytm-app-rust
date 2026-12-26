@@ -4,8 +4,8 @@ use crate::config::{
 use crate::hotkeys::HotkeyRegistrationReport;
 use crate::images::ImageCache;
 use crate::model::{
-    AudioQuality, LibraryData, MoodChip, PlaylistDetail, SearchFilter, SearchResults, Shelf,
-    ShelfItem, ShelfItemKind, ShelfLayout, Track, TrackLyrics,
+    AudioQuality, LibraryData, MoodChip, PlaylistDetail, RankTrend, SearchFilter, SearchResults,
+    Shelf, ShelfItem, ShelfItemKind, ShelfLayout, Track, TrackLyrics,
 };
 use crate::offline::{format_bytes, OfflineManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
@@ -31,9 +31,32 @@ pub enum NavTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibrarySubTab {
+    All,
     Playlists,
     Liked,
+    Albums,
+    Artists,
+    Profiles,
+    Podcasts,
     History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    RecentlyPlayed,
+    AToZ,
+    ZToA,
+}
+
+impl LibrarySort {
+    pub fn label(self) -> &'static str {
+        match self {
+            LibrarySort::RecentlyPlayed => "Recently played",
+            LibrarySort::AToZ => "A to Z",
+            LibrarySort::ZToA => "Z to A",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +138,12 @@ pub enum UiIntent {
     SelectHomeMood(Option<MoodChip>),
     LoadMoreHome,
     RefreshExplore,
+    OpenExploreCategory {
+        title: String,
+        browse_id: String,
+        params: Option<String>,
+    },
+    BackToExplore,
     RunSearch { query: String, filter: SearchFilter },
     RefreshLibrary,
     RescanDownloads,
@@ -187,9 +216,12 @@ pub struct ViewCtx<'a> {
     pub active_mood: &'a mut Option<String>,
     pub explore_loading: bool,
     pub explore_shelves: &'a [Shelf],
+    pub explore_category_title: Option<&'a str>,
     pub library_loading: bool,
     pub library_data: &'a LibraryData,
     pub library_subtab: &'a mut LibrarySubTab,
+    pub library_sort: &'a mut LibrarySort,
+    pub library_sort_menu_open: &'a mut bool,
     pub playlist_loading: bool,
     pub playlist_detail: Option<&'a PlaylistDetail>,
     pub settings_subtab: &'a mut SettingsSubTab,
@@ -223,7 +255,8 @@ pub fn ytm_outline_pill_btn(ui: &mut Ui, label: &str) -> egui::Response {
     )
 }
 
-/// Frameless YouTube Music desktop square/circle artwork card (2-line titles + centered Play on songs).
+/// Frameless YouTube Music desktop square/circle/widescreen artwork card
+/// (2-line titles + centered Play triangle on songs & 16:9 music videos).
 fn render_ytm_shelf_item(
     ui: &mut Ui,
     item: &ShelfItem,
@@ -231,8 +264,10 @@ fn render_ytm_shelf_item(
     images: &mut ImageCache,
     intents: &mut Vec<UiIntent>,
 ) {
-    let art_size = 176.0_f32;
-    let card_size = Vec2::new(art_size, art_size + 68.0);
+    let is_wide = item.is_widescreen;
+    let art_w = if is_wide { 296.0_f32 } else { 176.0_f32 };
+    let art_h = if is_wide { 166.0_f32 } else { 176.0_f32 };
+    let card_size = Vec2::new(art_w, art_h + 68.0);
     // Viewport visibility culling: skip loading/decoding/painting cards scrolled outside the viewport
     // (with 220px lookahead margin so scrolling in is instant and off-screen cards never thrash cache!)
     let expected_rect = egui::Rect::from_min_size(ui.cursor().min, card_size);
@@ -241,26 +276,37 @@ fn render_ytm_shelf_item(
         return;
     }
 
-    let is_artist = matches!(item.kind, ShelfItemKind::Artist { .. });
+    let is_circle = item.is_circle || matches!(item.kind, ShelfItemKind::Artist { .. });
     let is_track = matches!(item.kind, ShelfItemKind::Track(_));
-    let rounding = if is_artist { (art_size * 0.5) as u8 } else { 10 };
+    let rounding = if is_circle && !is_wide {
+        (art_w * 0.5) as u8
+    } else if is_wide {
+        8
+    } else {
+        10
+    };
 
     ui.allocate_ui_with_layout(
         card_size,
         egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
-            let tex = images.get_or_load(None, item.thumbnail_url.as_deref());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let tex = if is_wide {
+                images.get_or_load_wide(None, item.thumbnail_url.as_deref())
+            } else {
+                images.get_or_load(None, item.thumbnail_url.as_deref())
+            };
             let art_resp = draw_thumb(
                 ui,
                 tex.as_ref(),
-                Vec2::splat(art_size),
+                Vec2::new(art_w, art_h),
                 rounding,
                 accent,
-                !is_track,
+                !is_track && !is_wide,
             );
 
-            // Real desktop music.youtube.com shows a crisp centered white Play triangle on Song cards!
-            if is_track {
+            // Real desktop music.youtube.com shows a crisp centered white Play triangle on Song & Video cards!
+            if is_track || is_wide {
                 if art_resp.hovered() {
                     ui.painter().rect_filled(
                         art_resp.rect,
@@ -270,45 +316,40 @@ fn render_ytm_shelf_item(
                 }
                 let p = ui.painter();
                 let c = art_resp.rect.center();
-                p.circle_filled(c, 22.0, Color32::from_rgba_premultiplied(0, 0, 0, 85));
-                paint_icon(p, c, 24.0, Icon::Play, Color32::WHITE);
+                if is_wide {
+                    // Clean solid white play triangle on 16:9 New music videos (exact desktop YTM!)
+                    p.circle_filled(c, 24.0, Color32::from_rgba_premultiplied(0, 0, 0, 60));
+                    paint_icon(p, c, 28.0, Icon::Play, Color32::WHITE);
+                } else {
+                    p.circle_filled(c, 22.0, Color32::from_rgba_premultiplied(0, 0, 0, 85));
+                    paint_icon(p, c, 24.0, Icon::Play, Color32::WHITE);
+                }
             }
 
-            ui.add_space(7.0);
-            let title_txt = truncate_str(&item.title, 42);
-            let sub_txt = truncate_str(&item.subtitle, 46);
+            ui.add_space(6.0);
+            let title_max = if is_wide { 58 } else { 42 };
+            let sub_max = if is_wide { 62 } else { 46 };
+            let title_txt = truncate_str(&item.title, title_max);
+            let sub_txt = truncate_str(&item.subtitle, sub_max);
 
-            let title_resp = ui.allocate_ui_with_layout(
-                Vec2::new(art_size, 34.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title_txt)
-                                .size(13.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        )
-                        .wrap()
-                        .sense(Sense::click()),
-                    )
-                },
-            )
-            .inner;
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(art_size, 26.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(sub_txt)
-                                .size(12.5)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
-                },
+            ui.set_max_width(art_w);
+            let title_resp = ui.add(
+                egui::Label::new(
+                    RichText::new(title_txt)
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .wrap()
+                .sense(Sense::click()),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(sub_txt)
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                )
+                .wrap(),
             );
 
             if art_resp.clicked() || title_resp.clicked() {
@@ -326,10 +367,186 @@ fn render_ytm_shelf_item(
                             browse_id: browse_id.clone(),
                         });
                     }
+                    ShelfItemKind::Category {
+                        browse_id, params, ..
+                    } => {
+                        intents.push(UiIntent::OpenExploreCategory {
+                            title: item.title.clone(),
+                            browse_id: browse_id.clone(),
+                            params: params.clone(),
+                        });
+                    }
                 }
             }
         },
     );
+}
+
+/// Top 3 large Explore navigation cards (`New releases`, `Charts`, `Moods & genres`)
+/// matching desktop `music.youtube.com/explore` 1:1.
+fn render_ytm_explore_nav_cards(
+    ui: &mut Ui,
+    items: &[ShelfItem],
+    intents: &mut Vec<UiIntent>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = 16.0_f32;
+    let count = items.len().min(4);
+    let avail = ui.available_width();
+    let card_w = ((avail - gap * ((count as f32) - 1.0)) / (count as f32)).max(180.0);
+    let card_h = 98.0_f32;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for item in items.iter().take(count) {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            let bg = if resp.hovered() {
+                Color32::from_rgb(44, 44, 44)
+            } else {
+                Color32::from_rgb(33, 33, 33)
+            };
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(12), bg);
+
+            let low = item.title.to_lowercase();
+            let icon_kind = if low.contains("chart") {
+                Icon::Charts
+            } else if low.contains("mood") || low.contains("genre") {
+                Icon::Moods
+            } else if low.contains("release") {
+                Icon::NewReleases
+            } else {
+                match &item.kind {
+                    ShelfItemKind::Category { icon_type, .. } => {
+                        let it = icon_type.as_deref().unwrap_or("").to_uppercase();
+                        if it.contains("TREND") || it.contains("CHART") {
+                            Icon::Charts
+                        } else if it.contains("MOOD") || it.contains("EMOT") || it.contains("SENTIMENT") {
+                            Icon::Moods
+                        } else {
+                            Icon::NewReleases
+                        }
+                    }
+                    _ => Icon::NewReleases,
+                }
+            };
+
+            paint_icon(
+                p,
+                pos2(rect.left() + 28.0, rect.top() + 30.0),
+                20.0,
+                icon_kind,
+                TEXT_PRIMARY,
+            );
+            p.text(
+                pos2(rect.left() + 18.0, rect.bottom() - 22.0),
+                egui::Align2::LEFT_CENTER,
+                &item.title,
+                egui::FontId::proportional(19.0),
+                TEXT_PRIMARY,
+            );
+
+            if resp.clicked() {
+                match &item.kind {
+                    ShelfItemKind::Category {
+                        browse_id, params, ..
+                    } => {
+                        intents.push(UiIntent::OpenExploreCategory {
+                            title: item.title.clone(),
+                            browse_id: browse_id.clone(),
+                            params: params.clone(),
+                        });
+                    }
+                    ShelfItemKind::Playlist { browse_id, .. }
+                    | ShelfItemKind::Album { browse_id }
+                    | ShelfItemKind::Artist { browse_id } => {
+                        intents.push(UiIntent::OpenBrowse {
+                            browse_id: browse_id.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+/// 4-row column of colored-left-stripe Mood & Genre pills matching desktop
+/// `music.youtube.com/explore` "Moods & genres" shelf 1:1.
+fn render_ytm_mood_column(
+    ui: &mut Ui,
+    col_items: &[ShelfItem],
+    rows_per_col: usize,
+    intents: &mut Vec<UiIntent>,
+) {
+    let pill_w = 196.0_f32;
+    let pill_h = 48.0_f32;
+    let gap_y = 12.0_f32;
+    let rows = rows_per_col.max(1);
+    let col_h = pill_h * (rows as f32) + gap_y * ((rows - 1) as f32);
+    let col_size = Vec2::new(pill_w, col_h);
+
+    let expected_rect = egui::Rect::from_min_size(ui.cursor().min, col_size);
+    if !ui.clip_rect().expand(260.0).intersects(expected_rect) {
+        ui.allocate_exact_size(col_size, Sense::hover());
+        return;
+    }
+
+    ui.allocate_ui_with_layout(col_size, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.spacing_mut().item_spacing.y = gap_y;
+        for item in col_items {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
+            let bg = if resp.hovered() {
+                Color32::from_rgb(46, 46, 46)
+            } else {
+                Color32::from_rgb(33, 33, 33)
+            };
+            let stripe_color = match &item.kind {
+                ShelfItemKind::Category {
+                    stripe_rgb: Some([r, g, b]),
+                    ..
+                } => Color32::from_rgb(*r, *g, *b),
+                _ => Color32::from_rgb(160, 160, 160),
+            };
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(6), bg);
+            // 6px left colored accent stripe with rounded left corners
+            let stripe_rect = egui::Rect::from_min_size(rect.min, Vec2::new(6.0, pill_h));
+            p.rect_filled(
+                stripe_rect,
+                CornerRadius {
+                    nw: 6,
+                    sw: 6,
+                    ne: 0,
+                    se: 0,
+                },
+                stripe_color,
+            );
+            let label_txt = truncate_str(&item.title, 24);
+            p.text(
+                pos2(rect.left() + 18.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label_txt,
+                egui::FontId::proportional(13.5),
+                TEXT_PRIMARY,
+            );
+
+            if resp.clicked() {
+                if let ShelfItemKind::Category {
+                    browse_id, params, ..
+                } = &item.kind
+                {
+                    intents.push(UiIntent::OpenExploreCategory {
+                        title: item.title.clone(),
+                        browse_id: browse_id.clone(),
+                        params: params.clone(),
+                    });
+                }
+            }
+        }
+    });
 }
 
 /// 4-row vertical compact song column matching real desktop `music.youtube.com`
@@ -385,6 +602,68 @@ fn render_ytm_compact_column(
                         if art_resp.clicked() {
                             clicked = true;
                         }
+
+                        // Optional chart rank & trend indicator (`▲ 1`, `▼ 2`, `• 3` on Explore Top songs & Trending!)
+                        let rank_w = if let Some(ref rank_str) = item.rank {
+                            ui.add_space(8.0);
+                            let has_trend = item.rank_trend != RankTrend::None;
+                            let w = if has_trend { 44.0 } else { 28.0 };
+                            let (rk_rect, _) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::hover());
+                            let p = ui.painter();
+                            let cy = rk_rect.center().y;
+                            if has_trend {
+                                let ix = rk_rect.left() + 8.0;
+                                match item.rank_trend {
+                                    RankTrend::Up => {
+                                        let green = Color32::from_rgb(43, 166, 64);
+                                        p.add(egui::Shape::convex_polygon(
+                                            vec![
+                                                pos2(ix, cy - 4.0),
+                                                pos2(ix + 5.5, cy + 3.5),
+                                                pos2(ix - 5.5, cy + 3.5),
+                                            ],
+                                            green,
+                                            Stroke::NONE,
+                                        ));
+                                    }
+                                    RankTrend::Down => {
+                                        let red = Color32::from_rgb(255, 78, 69);
+                                        p.add(egui::Shape::convex_polygon(
+                                            vec![
+                                                pos2(ix - 5.5, cy - 3.5),
+                                                pos2(ix + 5.5, cy - 3.5),
+                                                pos2(ix, cy + 4.0),
+                                            ],
+                                            red,
+                                            Stroke::NONE,
+                                        ));
+                                    }
+                                    RankTrend::Neutral => {
+                                        p.circle_filled(pos2(ix, cy), 2.5, Color32::from_rgb(150, 150, 150));
+                                    }
+                                    RankTrend::None => {}
+                                }
+                                p.text(
+                                    pos2(rk_rect.left() + 26.0, cy),
+                                    egui::Align2::CENTER_CENTER,
+                                    rank_str,
+                                    egui::FontId::proportional(13.5),
+                                    TEXT_PRIMARY,
+                                );
+                            } else {
+                                p.text(
+                                    pos2(rk_rect.center().x, cy),
+                                    egui::Align2::CENTER_CENTER,
+                                    rank_str,
+                                    egui::FontId::proportional(13.5),
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                            w + 8.0
+                        } else {
+                            0.0
+                        };
+
                         ui.add_space(8.0);
 
                         let dur_text = match &item.kind {
@@ -397,12 +676,12 @@ fn render_ytm_compact_column(
                         };
                         let right_reserve = if row_hovered {
                             64.0
-                        } else if dur_text.is_some() {
+                        } else if dur_text.is_some() && item.rank.is_none() {
                             54.0
                         } else {
                             8.0
                         };
-                        let text_w = (col_w - 12.0 - 48.0 - 16.0 - right_reserve).max(110.0);
+                        let text_w = (col_w - 12.0 - 48.0 - rank_w - 16.0 - right_reserve).max(110.0);
 
                         ui.allocate_ui_with_layout(
                             Vec2::new(text_w, 46.0),
@@ -465,8 +744,10 @@ fn render_ytm_compact_column(
                                         intents.push(UiIntent::AddToQueue(track.clone()));
                                     }
                                 }
-                            } else if let Some(ref dt) = dur_text {
-                                ui.label(RichText::new(dt).size(12.0).color(TEXT_MUTED));
+                            } else if item.rank.is_none() {
+                                if let Some(ref dt) = dur_text {
+                                    ui.label(RichText::new(dt).size(12.0).color(TEXT_MUTED));
+                                }
                             }
                         });
                     });
@@ -483,6 +764,15 @@ fn render_ytm_compact_column(
                     | ShelfItemKind::Artist { browse_id } => {
                         intents.push(UiIntent::OpenBrowse {
                             browse_id: browse_id.clone(),
+                        });
+                    }
+                    ShelfItemKind::Category {
+                        browse_id, params, ..
+                    } => {
+                        intents.push(UiIntent::OpenExploreCategory {
+                            title: item.title.clone(),
+                            browse_id: browse_id.clone(),
+                            params: params.clone(),
                         });
                     }
                 }
@@ -523,129 +813,178 @@ fn render_shelves_list(
     intents: &mut Vec<UiIntent>,
 ) {
     for (s_idx, shelf) in shelves.iter().enumerate() {
+        // Explore top 3 full-width nav cards (`New releases`, `Charts`, `Moods & genres`)
+        if shelf.layout == ShelfLayout::NavCards {
+            render_ytm_explore_nav_cards(ui, &shelf.items, intents);
+            ui.add_space(34.0);
+            continue;
+        }
+
         let scroll_id = ui.make_persistent_id((salt_prefix, "hscroll", s_idx));
         let offset_id = scroll_id.with("target_x");
         let mut target_x: Option<f32> = ui.ctx().data(|d| d.get_temp(offset_id));
 
         let is_compact = shelf.layout == ShelfLayout::CompactColumns;
+        let is_mood_grid = shelf.layout == ShelfLayout::MoodGrid;
         let rows_per_col = shelf.rows_per_column.max(4);
-        let num_cols = if is_compact {
+        let num_cols = if is_compact || is_mood_grid {
             shelf.items.len().div_ceil(rows_per_col)
         } else {
             shelf.items.len()
         };
-        let col_stride = if is_compact { 388.0_f32 } else { 192.0_f32 };
+        let has_wide = !is_compact
+            && !is_mood_grid
+            && shelf.items.first().map(|it| it.is_widescreen).unwrap_or(false);
+        let col_stride = if is_compact {
+            388.0_f32
+        } else if is_mood_grid {
+            210.0_f32
+        } else if has_wide {
+            312.0_f32
+        } else {
+            192.0_f32
+        };
 
-        ui.horizontal(|ui| {
-            // Optional circular header avatar (DRISSBIX / Hatsune Miku / DJ Javi26!)
-            if let Some(ref thumb_url) = shelf.header_thumbnail_url {
-                let av = images.get_or_load_row(None, Some(thumb_url.as_str()));
-                draw_thumb(ui, av.as_ref(), Vec2::splat(44.0), 22, accent, false);
-                ui.add_space(12.0);
-            }
-
-            ui.vertical(|ui| {
-                if let Some(ref strap) = shelf.strapline {
-                    ui.label(
-                        RichText::new(strap.to_uppercase())
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                }
-                ui.label(
-                    RichText::new(&shelf.title)
-                        .size(26.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let step = (ui.available_width() * 0.72).clamp(360.0, 780.0);
-                let cur_x: f32 = ui
-                    .ctx()
-                    .data(|d| d.get_temp(scroll_id.with("cur_x")))
-                    .unwrap_or(0.0);
-                let max_x: f32 = ((num_cols as f32) * col_stride - ui.available_width()).max(0.0);
-
-                // Circular `>` next arrow button (exact desktop music.youtube.com!)
-                let next_btn = egui::Button::new(
-                    RichText::new("›")
-                        .size(18.0)
-                        .color(if cur_x < max_x - 4.0 { TEXT_PRIMARY } else { TEXT_MUTED }),
-                )
-                .fill(Color32::from_rgb(22, 22, 22))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
-                .corner_radius(CornerRadius::same(16))
-                .min_size(Vec2::splat(32.0));
-                if ui.add(next_btn).on_hover_text("Scroll right").clicked() {
-                    target_x = Some((cur_x + step).min(max_x));
+        if !shelf.title.is_empty() {
+            ui.horizontal(|ui| {
+                // Optional circular header avatar (DRISSBIX / Hatsune Miku / DJ Javi26!)
+                if let Some(ref thumb_url) = shelf.header_thumbnail_url {
+                    let av = images.get_or_load_row(None, Some(thumb_url.as_str()));
+                    draw_thumb(ui, av.as_ref(), Vec2::splat(44.0), 22, accent, false);
+                    ui.add_space(12.0);
                 }
 
-                // Circular `<` prev arrow button
-                let prev_btn = egui::Button::new(
-                    RichText::new("‹")
-                        .size(18.0)
-                        .color(if cur_x > 4.0 { TEXT_PRIMARY } else { TEXT_MUTED }),
-                )
-                .fill(Color32::from_rgb(22, 22, 22))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
-                .corner_radius(CornerRadius::same(16))
-                .min_size(Vec2::splat(32.0));
-                if ui.add(prev_btn).on_hover_text("Scroll left").clicked() {
-                    target_x = Some((cur_x - step).max(0.0));
-                }
-
-                // Optional `Play all` or `More` pill button matching desktop YTM!
-                let more_lbl = shelf.more_label.as_deref().or_else(|| {
-                    if is_compact {
-                        Some("Play all")
-                    } else {
-                        None
+                ui.vertical(|ui| {
+                    if let Some(ref strap) = shelf.strapline {
+                        ui.label(
+                            RichText::new(strap.to_uppercase())
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
                     }
+                    ui.label(
+                        RichText::new(&shelf.title)
+                            .size(26.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
                 });
-                if let Some(lbl) = more_lbl {
-                    ui.add_space(6.0);
-                    let pill = egui::Button::new(
-                        RichText::new(lbl).size(12.5).strong().color(TEXT_PRIMARY),
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let step = (ui.available_width() * 0.72).clamp(360.0, 780.0);
+                    let cur_x: f32 = ui
+                        .ctx()
+                        .data(|d| d.get_temp(scroll_id.with("cur_x")))
+                        .unwrap_or(0.0);
+                    let max_x: f32 =
+                        ((num_cols as f32) * col_stride - ui.available_width()).max(0.0);
+
+                    // Circular `>` next arrow button (exact desktop music.youtube.com!)
+                    let next_btn = egui::Button::new(
+                        RichText::new("›")
+                            .size(18.0)
+                            .color(if cur_x < max_x - 4.0 {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            }),
                     )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(66, 66, 66)))
+                    .fill(Color32::from_rgb(22, 22, 22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
                     .corner_radius(CornerRadius::same(16))
-                    .min_size(Vec2::new(56.0, 30.0));
-                    if ui.add(pill).clicked() {
-                        if lbl.eq_ignore_ascii_case("play all") || shelf.more_browse_id.is_none() {
-                            let tracks: Vec<Track> = shelf
-                                .items
-                                .iter()
-                                .filter_map(|it| match &it.kind {
-                                    ShelfItemKind::Track(t) => Some(t.clone()),
-                                    _ => None,
-                                })
-                                .collect();
-                            if !tracks.is_empty() {
-                                intents.push(UiIntent::PlayList {
-                                    tracks,
-                                    start_index: 0,
-                                    shuffle: false,
-                                });
+                    .min_size(Vec2::splat(32.0));
+                    if ui.add(next_btn).on_hover_text("Scroll right").clicked() {
+                        target_x = Some((cur_x + step).min(max_x));
+                    }
+
+                    // Circular `<` prev arrow button
+                    let prev_btn = egui::Button::new(
+                        RichText::new("‹")
+                            .size(18.0)
+                            .color(if cur_x > 4.0 {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .fill(Color32::from_rgb(22, 22, 22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
+                    .corner_radius(CornerRadius::same(16))
+                    .min_size(Vec2::splat(32.0));
+                    if ui.add(prev_btn).on_hover_text("Scroll left").clicked() {
+                        target_x = Some((cur_x - step).max(0.0));
+                    }
+
+                    // Optional `Play all` or `More` pill button matching desktop YTM!
+                    let more_lbl = shelf.more_label.as_deref().or_else(|| {
+                        if is_compact && shelf.items.first().and_then(|i| i.rank.as_ref()).is_none()
+                        {
+                            Some("Play all")
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(lbl) = more_lbl {
+                        ui.add_space(6.0);
+                        let pill = egui::Button::new(
+                            RichText::new(lbl).size(12.5).strong().color(TEXT_PRIMARY),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(66, 66, 66)))
+                        .corner_radius(CornerRadius::same(16))
+                        .min_size(Vec2::new(56.0, 30.0));
+                        if ui.add(pill).clicked() {
+                            if lbl.eq_ignore_ascii_case("play all")
+                                || shelf.more_browse_id.is_none()
+                            {
+                                let tracks: Vec<Track> = shelf
+                                    .items
+                                    .iter()
+                                    .filter_map(|it| match &it.kind {
+                                        ShelfItemKind::Track(t) => Some(t.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if !tracks.is_empty() {
+                                    intents.push(UiIntent::PlayList {
+                                        tracks,
+                                        start_index: 0,
+                                        shuffle: false,
+                                    });
+                                } else if let Some(ref bid) = shelf.more_browse_id {
+                                    if bid.starts_with("FEmusic_") {
+                                        intents.push(UiIntent::OpenExploreCategory {
+                                            title: shelf.title.clone(),
+                                            browse_id: bid.clone(),
+                                            params: None,
+                                        });
+                                    } else {
+                                        intents.push(UiIntent::OpenBrowse {
+                                            browse_id: bid.clone(),
+                                        });
+                                    }
+                                } else if max_x > 4.0 {
+                                    target_x = Some((cur_x + step).min(max_x));
+                                }
                             } else if let Some(ref bid) = shelf.more_browse_id {
-                                intents.push(UiIntent::OpenBrowse {
-                                    browse_id: bid.clone(),
-                                });
-                            } else if max_x > 4.0 {
-                                target_x = Some((cur_x + step).min(max_x));
+                                if bid.starts_with("FEmusic_") {
+                                    intents.push(UiIntent::OpenExploreCategory {
+                                        title: shelf.title.clone(),
+                                        browse_id: bid.clone(),
+                                        params: None,
+                                    });
+                                } else {
+                                    intents.push(UiIntent::OpenBrowse {
+                                        browse_id: bid.clone(),
+                                    });
+                                }
                             }
-                        } else if let Some(ref bid) = shelf.more_browse_id {
-                            intents.push(UiIntent::OpenBrowse {
-                                browse_id: bid.clone(),
-                            });
                         }
                     }
-                }
+                });
             });
-        });
-        ui.add_space(12.0);
+            ui.add_space(14.0);
+        }
 
         let mut sa = ScrollArea::horizontal().id_salt((salt_prefix, s_idx));
         if let Some(tx) = target_x.take() {
@@ -654,7 +993,12 @@ fn render_shelves_list(
         }
         let out = sa.show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                if is_compact {
+                if is_mood_grid {
+                    for chunk in shelf.items.chunks(rows_per_col) {
+                        render_ytm_mood_column(ui, chunk, rows_per_col, intents);
+                        ui.add_space(14.0);
+                    }
+                } else if is_compact {
                     for chunk in shelf.items.chunks(rows_per_col) {
                         render_ytm_compact_column(ui, chunk, rows_per_col, accent, images, intents);
                         ui.add_space(20.0);
@@ -669,7 +1013,7 @@ fn render_shelves_list(
         });
         ui.ctx()
             .data_mut(|d| d.insert_temp(scroll_id.with("cur_x"), out.state.offset.x));
-        ui.add_space(32.0);
+        ui.add_space(34.0);
     }
 }
 
@@ -849,26 +1193,85 @@ pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
         return;
     }
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Explore").size(26.0).strong().color(TEXT_PRIMARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked() {
-                intents.push(UiIntent::RefreshExplore);
+    // Root Explore on desktop music.youtube.com has NO "Explore" heading — it starts
+    // directly with the 3 large nav cards (`New releases`, `Charts`, `Moods & genres`)!
+    // Category sub-pages show a clean `‹ Explore` back pill + category title.
+    if let Some(cat_title) = v.explore_category_title {
+        ui.horizontal(|ui| {
+            let back_btn = egui::Button::new(
+                RichText::new("‹  Explore")
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(Color32::from_rgb(28, 28, 28))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(Vec2::new(84.0, 32.0));
+            if ui.add(back_btn).clicked() {
+                intents.push(UiIntent::BackToExplore);
             }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(cat_title)
+                    .size(26.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Refresh,
+                    15.0,
+                    32.0,
+                    TEXT_SECONDARY,
+                    Color32::WHITE,
+                    "Refresh Explore",
+                )
+                .clicked()
+                {
+                    intents.push(UiIntent::BackToExplore);
+                    intents.push(UiIntent::RefreshExplore);
+                }
+            });
         });
-    });
-    ui.add_space(16.0);
+        ui.add_space(18.0);
+    }
 
     if v.explore_loading && v.explore_shelves.is_empty() {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            render_skeleton_shelves(ui, 3);
-        });
+        ScrollArea::vertical()
+            .id_salt("explore_skeleton_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if v.explore_category_title.is_none() {
+                    let gap = 16.0_f32;
+                    let w = ((ui.available_width() - gap * 2.0) / 3.0).max(180.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for i in 0..3 {
+                            skeleton_rect(ui, Vec2::new(w, 98.0), 12, i as f32 * 0.14);
+                        }
+                    });
+                    ui.add_space(30.0);
+                }
+                render_skeleton_shelves(ui, 3);
+            });
         return;
     }
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        render_shelves_list(ui, v.explore_shelves, "explore_shelf", accent, v.images, intents);
-    });
+    ScrollArea::vertical()
+        .id_salt(("explore_main_scroll", v.explore_category_title.unwrap_or("root")))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            render_shelves_list(
+                ui,
+                v.explore_shelves,
+                "explore_shelf",
+                accent,
+                v.images,
+                intents,
+            );
+        });
 }
 
 pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
@@ -998,6 +1401,15 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
                                                     browse_id: browse_id.clone(),
                                                 });
                                             }
+                                            ShelfItemKind::Category {
+                                                browse_id, params, ..
+                                            } => {
+                                                intents.push(UiIntent::OpenExploreCategory {
+                                                    title: top.title.clone(),
+                                                    browse_id: browse_id.clone(),
+                                                    params: params.clone(),
+                                                });
+                                            }
                                         }
                                     }
                                 },
@@ -1035,6 +1447,17 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
                                         if ytm_white_pill_btn(ui, "Open").clicked() {
                                             intents.push(UiIntent::OpenBrowse {
                                                 browse_id: browse_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    ShelfItemKind::Category {
+                                        browse_id, params, ..
+                                    } => {
+                                        if ytm_white_pill_btn(ui, "Open").clicked() {
+                                            intents.push(UiIntent::OpenExploreCategory {
+                                                title: top.title.clone(),
+                                                browse_id: browse_id.clone(),
+                                                params: params.clone(),
                                             });
                                         }
                                     }
@@ -1121,6 +1544,145 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
     });
 }
 
+/// Iconic purple-to-pink gradient "Liked Music" card matching desktop `music.youtube.com/library` 1:1.
+fn render_liked_music_card(ui: &mut Ui) -> bool {
+    let art_size = 176.0_f32;
+    let card_size = Vec2::new(art_size, art_size + 68.0);
+    let mut clicked = false;
+
+    ui.allocate_ui_with_layout(
+        card_size,
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let (rect, art_resp) =
+                ui.allocate_exact_size(Vec2::splat(art_size), Sense::click());
+            let p = ui.painter();
+
+            // Smooth diagonal purple-blue to magenta-pink gradient (exact YTM Liked Music tile!)
+            let strips = 18usize;
+            for i in 0..strips {
+                let t = i as f32 / (strips - 1) as f32;
+                let r = (106.0 + t * 124.0) as u8;
+                let g = (94.0 + t * 12.0) as u8;
+                let b = (242.0 - t * 44.0) as u8;
+                let y0 = rect.top() + (i as f32 / strips as f32) * rect.height();
+                let y1 = rect.top() + ((i + 1) as f32 / strips as f32) * rect.height() + 0.5;
+                let strip_r = egui::Rect::from_min_max(
+                    pos2(rect.left(), y0),
+                    pos2(rect.right(), y1.min(rect.bottom())),
+                );
+                let cr = if i == 0 {
+                    CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    }
+                } else if i + 1 == strips {
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 10,
+                    }
+                } else {
+                    CornerRadius::ZERO
+                };
+                p.rect_filled(strip_r, cr, Color32::from_rgb(r, g, b));
+            }
+            if art_resp.hovered() {
+                p.rect_filled(
+                    rect,
+                    CornerRadius::same(10),
+                    Color32::from_rgba_premultiplied(0, 0, 0, 35),
+                );
+            }
+
+            // Bold solid white thumbs-up icon centered inside the gradient card
+            let c = rect.center();
+            // Wrist cuff on the left
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    pos2(c.x - 32.0, c.y - 4.0),
+                    pos2(c.x - 19.0, c.y + 28.0),
+                ),
+                CornerRadius::same(3),
+                Color32::WHITE,
+            );
+            // Palm + fingers block
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    pos2(c.x - 13.0, c.y - 6.0),
+                    pos2(c.x + 28.0, c.y + 28.0),
+                ),
+                CornerRadius::same(9),
+                Color32::WHITE,
+            );
+            // Raised thumb polygon rising cleanly from palm
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(c.x - 13.0, c.y - 4.0),
+                    pos2(c.x + 1.0, c.y - 31.0),
+                    pos2(c.x + 11.0, c.y - 29.0),
+                    pos2(c.x + 11.0, c.y - 4.0),
+                ],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+            p.circle_filled(pos2(c.x + 6.0, c.y - 27.0), 5.5, Color32::WHITE);
+
+            ui.add_space(6.0);
+            ui.set_max_width(art_size);
+            let title_resp = ui.add(
+                egui::Label::new(
+                    RichText::new("Liked Music")
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .sense(Sense::click()),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (pr, _) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());
+                paint_icon(ui.painter(), pr.center(), 10.5, Icon::Pin, TEXT_SECONDARY);
+                ui.label(RichText::new("Auto playlist").size(12.5).color(TEXT_SECONDARY));
+            });
+
+            if art_resp.clicked() || title_resp.clicked() {
+                clicked = true;
+            }
+        },
+    );
+
+    clicked
+}
+
+fn sort_library_items(items: &mut Vec<ShelfItem>, sort: LibrarySort) {
+    match sort {
+        LibrarySort::RecentlyPlayed => {}
+        LibrarySort::AToZ => {
+            items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        }
+        LibrarySort::ZToA => {
+            items.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()));
+        }
+    }
+}
+
+fn is_liked_music_item(item: &ShelfItem) -> bool {
+    if item.title.eq_ignore_ascii_case("Liked Music") {
+        return true;
+    }
+    matches!(&item.kind, ShelfItemKind::Playlist { browse_id, .. } if browse_id == "VLLM" || browse_id == "LM")
+}
+
+fn is_profile_item(item: &ShelfItem) -> bool {
+    let sub = item.subtitle.to_lowercase();
+    sub.starts_with("profile") || sub.contains("• @")
+}
+
 pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
     let accent = accent_color(v.settings.accent);
 
@@ -1156,68 +1718,431 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
         return;
     }
 
-    // YTM Library filter chips (`8px` rounded rectangles)
+    // 1. Top `LIBRARY  |  DOWNLOADS` underline tab bar + History & Refresh buttons (exact desktop YTM!)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 28.0;
+        let lib_active = *v.library_subtab != LibrarySubTab::History;
+        let (lib_rect, lib_resp) = ui.allocate_exact_size(Vec2::new(66.0, 34.0), Sense::click());
+        ui.painter().text(
+            lib_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "LIBRARY",
+            egui::FontId::proportional(13.0),
+            if lib_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+        if lib_active {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    pos2(lib_rect.left(), lib_rect.bottom() - 2.0),
+                    pos2(lib_rect.right(), lib_rect.bottom()),
+                ),
+                CornerRadius::ZERO,
+                Color32::WHITE,
+            );
+        }
+        if lib_resp.clicked() {
+            *v.library_subtab = LibrarySubTab::All;
+        }
+
+        let (dl_rect, dl_resp) = ui.allocate_exact_size(Vec2::new(88.0, 34.0), Sense::click());
+        ui.painter().text(
+            dl_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "DOWNLOADS",
+            egui::FontId::proportional(13.0),
+            if dl_resp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        if dl_resp.clicked() {
+            intents.push(UiIntent::GoToTab(NavTab::Downloads));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !v.settings.offline_mode
+                && icon_button(
+                    ui,
+                    Icon::Refresh,
+                    15.0,
+                    32.0,
+                    TEXT_SECONDARY,
+                    Color32::WHITE,
+                    "Refresh Library",
+                )
+                .clicked()
+            {
+                intents.push(UiIntent::RefreshLibrary);
+            }
+            let hist_active = *v.library_subtab == LibrarySubTab::History;
+            if icon_button(
+                ui,
+                Icon::History,
+                16.0,
+                32.0,
+                if hist_active { Color32::WHITE } else { TEXT_SECONDARY },
+                Color32::WHITE,
+                "Listening history",
+            )
+            .clicked()
+            {
+                *v.library_subtab = if hist_active {
+                    LibrarySubTab::All
+                } else {
+                    LibrarySubTab::History
+                };
+            }
+        });
+    });
+
+    // Subtle full-width separator hairline below LIBRARY | DOWNLOADS tabs
+    let div_y = ui.cursor().min.y;
+    let div_rect = egui::Rect::from_min_size(pos2(ui.min_rect().left(), div_y), Vec2::new(ui.available_width(), 1.0));
+    ui.painter().rect_filled(div_rect, CornerRadius::ZERO, Color32::from_rgb(32, 32, 32));
+    ui.add_space(16.0);
+
+    // 2. Toggleable filter chips (`Playlists | Songs | Albums | Artists | Profiles | Podcasts`)
+    //    + right-aligned `Recently played ⌄` sort dropdown pill!
+    let mut sort_btn_rect = egui::Rect::NOTHING;
     ui.horizontal(|ui| {
         for (sub, label) in [
             (LibrarySubTab::Playlists, "Playlists"),
             (LibrarySubTab::Liked, "Songs"),
-            (LibrarySubTab::History, "History"),
+            (LibrarySubTab::Albums, "Albums"),
+            (LibrarySubTab::Artists, "Artists"),
+            (LibrarySubTab::Profiles, "Profiles"),
+            (LibrarySubTab::Podcasts, "Podcasts"),
         ] {
             let sel = *v.library_subtab == sub;
             if ytm_filter_chip(ui, label, sel).clicked() {
-                *v.library_subtab = sub;
+                *v.library_subtab = if sel { LibrarySubTab::All } else { sub };
             }
         }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !v.settings.offline_mode
-                && icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked()
-            {
-                intents.push(UiIntent::RefreshLibrary);
+            let sort_pill = egui::Button::new(
+                RichText::new(format!("{}  ⌄", v.library_sort.label()))
+                    .size(13.0)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(Color32::from_rgb(30, 30, 30))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)))
+            .corner_radius(CornerRadius::same(18))
+            .min_size(Vec2::new(132.0, 34.0));
+            let sresp = ui.add(sort_pill);
+            sort_btn_rect = sresp.rect;
+            if sresp.clicked() {
+                *v.library_sort_menu_open = !*v.library_sort_menu_open;
             }
         });
     });
-    ui.add_space(18.0);
+
+    // Floating `Recently played` / `A to Z` / `Z to A` sort menu
+    if *v.library_sort_menu_open && sort_btn_rect != egui::Rect::NOTHING {
+        let menu_w = 176.0_f32;
+        let menu_pos = pos2((sort_btn_rect.right() - menu_w).max(8.0), sort_btn_rect.bottom() + 6.0);
+        let area_resp = egui::Area::new(egui::Id::new("library_sort_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(33, 33, 33))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(0, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        for opt in [
+                            LibrarySort::RecentlyPlayed,
+                            LibrarySort::AToZ,
+                            LibrarySort::ZToA,
+                        ] {
+                            let active = *v.library_sort == opt;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(menu_w, 38.0), Sense::click());
+                            if resp.hovered() || active {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::ZERO,
+                                    if resp.hovered() {
+                                        Color32::from_rgb(52, 52, 52)
+                                    } else {
+                                        Color32::from_rgb(42, 42, 42)
+                                    },
+                                );
+                            }
+                            ui.painter().text(
+                                pos2(r.left() + 16.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                opt.label(),
+                                egui::FontId::proportional(13.5),
+                                if active { Color32::WHITE } else { TEXT_PRIMARY },
+                            );
+                            if resp.clicked() {
+                                *v.library_sort = opt;
+                                *v.library_sort_menu_open = false;
+                            }
+                        }
+                    });
+            });
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if let Some(ppos) = ui.input(|i| i.pointer.interact_pos()) {
+                if !area_resp.response.rect.contains(ppos) && !sort_btn_rect.contains(ppos) {
+                    *v.library_sort_menu_open = false;
+                }
+            }
+        }
+    }
+
+    ui.add_space(20.0);
 
     if v.library_loading {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match *v.library_subtab {
-            LibrarySubTab::Playlists => render_skeleton_card_grid(ui, 10),
-            LibrarySubTab::Liked | LibrarySubTab::History => {
-                render_skeleton_track_rows(ui, 10, v.settings.compact_mode);
-            }
-        });
+        ScrollArea::vertical()
+            .id_salt("library_skeleton_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match *v.library_subtab {
+                LibrarySubTab::Liked | LibrarySubTab::History => {
+                    render_skeleton_track_rows(ui, 10, v.settings.compact_mode);
+                }
+                _ => render_skeleton_card_grid(ui, 12),
+            });
         return;
     }
 
     match *v.library_subtab {
-        LibrarySubTab::Playlists => {
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 18.0);
-                    for item in &v.library_data.playlists {
-                        render_ytm_shelf_item(ui, item, accent, v.images, intents);
+        LibrarySubTab::All => {
+            // Combined desktop YTM Library grid: Liked Music gradient tile + landing items (Playlists, Albums, circular Artists & Profiles!)
+            let mut items: Vec<ShelfItem> = if !v.library_data.landing_items.is_empty() {
+                v.library_data
+                    .landing_items
+                    .iter()
+                    .filter(|it| !is_liked_music_item(it))
+                    .cloned()
+                    .collect()
+            } else {
+                let mut merged = Vec::new();
+                for it in &v.library_data.playlists {
+                    if !is_liked_music_item(it) {
+                        merged.push(it.clone());
                     }
+                }
+                merged.extend(v.library_data.albums.iter().cloned());
+                merged.extend(v.library_data.artists.iter().cloned());
+                merged
+            };
+            sort_library_items(&mut items, *v.library_sort);
+
+            ScrollArea::vertical()
+                .id_salt("library_all_grid_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                        if render_liked_music_card(ui) {
+                            *v.library_subtab = LibrarySubTab::Liked;
+                        }
+                        for item in &items {
+                            render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                        }
+                    });
                 });
-            });
+        }
+        LibrarySubTab::Playlists => {
+            let mut items: Vec<ShelfItem> = v
+                .library_data
+                .playlists
+                .iter()
+                .filter(|it| !is_liked_music_item(it))
+                .cloned()
+                .collect();
+            sort_library_items(&mut items, *v.library_sort);
+
+            ScrollArea::vertical()
+                .id_salt("library_playlists_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                        if render_liked_music_card(ui) {
+                            *v.library_subtab = LibrarySubTab::Liked;
+                        }
+                        for item in &items {
+                            render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                        }
+                    });
+                });
+        }
+        LibrarySubTab::Albums => {
+            let mut items: Vec<ShelfItem> = if !v.library_data.albums.is_empty() {
+                v.library_data.albums.clone()
+            } else {
+                v.library_data
+                    .landing_items
+                    .iter()
+                    .filter(|it| matches!(it.kind, ShelfItemKind::Album { .. }))
+                    .cloned()
+                    .collect()
+            };
+            sort_library_items(&mut items, *v.library_sort);
+
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("No saved albums in your library yet.")
+                        .size(14.0)
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("library_albums_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                            for item in &items {
+                                render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                            }
+                        });
+                    });
+            }
+        }
+        LibrarySubTab::Artists => {
+            let mut seen = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            for it in v
+                .library_data
+                .artists
+                .iter()
+                .chain(v.library_data.landing_items.iter())
+            {
+                if (it.is_circle || matches!(it.kind, ShelfItemKind::Artist { .. }))
+                    && !is_profile_item(it)
+                    && seen.insert(it.title.to_lowercase())
+                {
+                    let mut c = it.clone();
+                    c.is_circle = true;
+                    items.push(c);
+                }
+            }
+            sort_library_items(&mut items, *v.library_sort);
+
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("No artists in your library yet.")
+                        .size(14.0)
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("library_artists_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                            for item in &items {
+                                render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                            }
+                        });
+                    });
+            }
+        }
+        LibrarySubTab::Profiles => {
+            let mut seen = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            for it in v
+                .library_data
+                .landing_items
+                .iter()
+                .chain(v.library_data.artists.iter())
+            {
+                if is_profile_item(it) && seen.insert(it.title.to_lowercase()) {
+                    let mut c = it.clone();
+                    c.is_circle = true;
+                    items.push(c);
+                }
+            }
+            sort_library_items(&mut items, *v.library_sort);
+
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("No followed profiles in your library yet.")
+                        .size(14.0)
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("library_profiles_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                            for item in &items {
+                                render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                            }
+                        });
+                    });
+            }
+        }
+        LibrarySubTab::Podcasts => {
+            let mut items: Vec<ShelfItem> = v
+                .library_data
+                .landing_items
+                .iter()
+                .filter(|it| it.subtitle.to_lowercase().contains("podcast"))
+                .cloned()
+                .collect();
+            sort_library_items(&mut items, *v.library_sort);
+
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("No saved podcasts in your library yet.")
+                        .size(14.0)
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("library_podcasts_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(16.0, 22.0);
+                            for item in &items {
+                                render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                            }
+                        });
+                    });
+            }
         }
         LibrarySubTab::Liked => {
-            if !v.library_data.liked_tracks.is_empty() {
+            let mut tracks = v.library_data.liked_tracks.clone();
+            match *v.library_sort {
+                LibrarySort::RecentlyPlayed => {}
+                LibrarySort::AToZ => {
+                    tracks.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                }
+                LibrarySort::ZToA => {
+                    tracks.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()));
+                }
+            }
+            if !tracks.is_empty() {
                 ui.horizontal(|ui| {
                     if ytm_white_pill_btn(ui, "Play all").clicked() {
                         intents.push(UiIntent::PlayList {
-                            tracks: v.library_data.liked_tracks.clone(),
+                            tracks: tracks.clone(),
                             start_index: 0,
                             shuffle: false,
                         });
                     }
                     if ytm_outline_pill_btn(ui, "Shuffle").clicked() {
                         intents.push(UiIntent::PlayList {
-                            tracks: v.library_data.liked_tracks.clone(),
+                            tracks: tracks.clone(),
                             start_index: 0,
                             shuffle: true,
                         });
                     }
-                    if !v.settings.offline_mode && ytm_outline_pill_btn(ui, "Download all").clicked() {
-                        intents.push(UiIntent::DownloadMany(v.library_data.liked_tracks.clone()));
+                    if !v.settings.offline_mode && ytm_outline_pill_btn(ui, "Download all").clicked()
+                    {
+                        intents.push(UiIntent::DownloadMany(tracks.clone()));
                     }
                 });
                 ui.add_space(12.0);
@@ -1226,10 +2151,13 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
             ScrollArea::vertical()
                 .id_salt("liked_rows_scroll")
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, v.library_data.liked_tracks.len(), |ui, row_range| {
+                .show_rows(ui, row_h, tracks.len(), |ui, row_range| {
                     for i in row_range {
-                        let track = &v.library_data.liked_tracks[i];
-                        let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                        let track = &tracks[i];
+                        let is_cur = v
+                            .current_track
+                            .map(|c| c.video_id == track.video_id)
+                            .unwrap_or(false);
                         let is_dl = v.offline.is_downloaded(&track.video_id);
                         let dl_st = v.offline.download_status(&track.video_id);
                         if let Some(act) = render_track_row(
@@ -1247,12 +2175,16 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                         ) {
                             match act {
                                 TrackRowAction::Play => intents.push(UiIntent::PlayList {
-                                    tracks: v.library_data.liked_tracks.clone(),
+                                    tracks: tracks.clone(),
                                     start_index: i,
                                     shuffle: false,
                                 }),
-                                TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
-                                TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::AddToQueue => {
+                                    intents.push(UiIntent::AddToQueue(track.clone()))
+                                }
+                                TrackRowAction::Download => {
+                                    intents.push(UiIntent::DownloadTrack(track.clone()))
+                                }
                                 TrackRowAction::DeleteOffline => {}
                             }
                         }
@@ -1260,6 +2192,13 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                 });
         }
         LibrarySubTab::History => {
+            ui.label(
+                RichText::new("Listening history")
+                    .size(20.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(10.0);
             let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
             ScrollArea::vertical()
                 .id_salt("history_rows_scroll")
@@ -1267,7 +2206,10 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                 .show_rows(ui, row_h, v.library_data.history_tracks.len(), |ui, row_range| {
                     for i in row_range {
                         let track = &v.library_data.history_tracks[i];
-                        let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                        let is_cur = v
+                            .current_track
+                            .map(|c| c.video_id == track.video_id)
+                            .unwrap_or(false);
                         let is_dl = v.offline.is_downloaded(&track.video_id);
                         let dl_st = v.offline.download_status(&track.video_id);
                         if let Some(act) = render_track_row(
@@ -1288,8 +2230,12 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                                     track: track.clone(),
                                     start_radio: true,
                                 }),
-                                TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
-                                TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::AddToQueue => {
+                                    intents.push(UiIntent::AddToQueue(track.clone()))
+                                }
+                                TrackRowAction::Download => {
+                                    intents.push(UiIntent::DownloadTrack(track.clone()))
+                                }
                                 TrackRowAction::DeleteOffline => {}
                             }
                         }

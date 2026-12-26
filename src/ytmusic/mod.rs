@@ -289,15 +289,34 @@ impl YtMusicClient {
         Ok(page.shelves)
     }
 
-    /// Load Explore / Charts shelves (including continuation pages).
+    /// Load Explore / Charts / Moods & genres shelves (including continuation pages).
     pub async fn get_explore(&self) -> Result<Vec<Shelf>, String> {
-        let json = self
-            .post_web_remix("browse", json!({ "browseId": "FEmusic_explore" }))
-            .await?;
+        self.get_browse_shelves("FEmusic_explore", None).await
+    }
+
+    /// Load any shelf-based browse page (`FEmusic_explore`, `FEmusic_new_releases`,
+    /// `FEmusic_charts`, `FEmusic_moods_and_genres`, or a specific Mood/Genre `browseId` + `params`).
+    pub async fn get_browse_shelves(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+    ) -> Result<Vec<Shelf>, String> {
+        let mut payload = json!({ "browseId": browse_id });
+        if let Some(p) = params.filter(|p| !p.is_empty()) {
+            payload["params"] = Value::String(p.to_string());
+        }
+        let json = self.post_web_remix("browse", payload).await?;
         let mut page = parser::parse_home_page(&json);
-        if let Some(tok) = page.continuation.take() {
-            if let Ok((more, _)) = self.get_home_continuation(&tok).await {
+        let mut cont = page.continuation.take();
+        for _ in 0..3 {
+            let Some(tok) = cont.take() else {
+                break;
+            };
+            if let Ok((more, next_tok)) = self.get_home_continuation(&tok).await {
                 page.shelves.extend(more);
+                cont = next_tok;
+            } else {
+                break;
             }
         }
         Ok(page.shelves)
@@ -448,7 +467,7 @@ impl YtMusicClient {
         })
     }
 
-    /// Fetch authenticated Library (Liked Songs, Playlists, History).
+    /// Fetch authenticated Library (Combined Landing grid, Liked Songs, Playlists, Albums, Artists, History).
     /// Explicitly verifies session validity if results come back empty so expired cookies
     /// surface cleanly instead of leaving a blank black screen.
     pub async fn get_library(&self) -> Result<LibraryData, String> {
@@ -456,14 +475,32 @@ impl YtMusicClient {
             return Err("Sign in to access your YouTube Music library.".into());
         }
 
-        let (liked_res, playlists_res, history_res) = tokio::join!(
+        let (landing_res, liked_res, playlists_res, albums_res, artists_res, history_res) = tokio::join!(
+            self.post_web_remix("browse", json!({ "browseId": "FEmusic_library_landing" })),
             self.get_playlist("VLLM"),
             self.post_web_remix("browse", json!({ "browseId": "FEmusic_liked_playlists" })),
+            self.post_web_remix("browse", json!({ "browseId": "FEmusic_liked_albums" })),
+            self.post_web_remix("browse", json!({ "browseId": "FEmusic_library_corpus_track_artists" })),
             self.post_web_remix("browse", json!({ "browseId": "FEmusic_history" })),
         );
 
+        let landing_items = landing_res
+            .as_ref()
+            .ok()
+            .map(|v| parser::parse_library_playlists(v))
+            .unwrap_or_default();
         let liked_tracks = liked_res.map(|p| p.tracks).unwrap_or_default();
         let playlists = playlists_res
+            .as_ref()
+            .ok()
+            .map(|v| parser::parse_library_playlists(v))
+            .unwrap_or_default();
+        let albums = albums_res
+            .as_ref()
+            .ok()
+            .map(|v| parser::parse_library_playlists(v))
+            .unwrap_or_default();
+        let artists = artists_res
             .as_ref()
             .ok()
             .map(|v| parser::parse_library_playlists(v))
@@ -474,15 +511,22 @@ impl YtMusicClient {
             .map(|v| parser::parse_history_tracks(v))
             .unwrap_or_default();
 
-        if playlists.is_empty() && liked_tracks.is_empty() && history_tracks.is_empty() {
+        if landing_items.is_empty()
+            && playlists.is_empty()
+            && liked_tracks.is_empty()
+            && history_tracks.is_empty()
+        {
             if self.verify_account().await.is_err() {
                 return Err("SESSION_EXPIRED".into());
             }
         }
 
         Ok(LibraryData {
+            landing_items,
             liked_tracks,
             playlists,
+            albums,
+            artists,
             history_tracks,
         })
     }

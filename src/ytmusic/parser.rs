@@ -1,6 +1,6 @@
 use crate::model::{
-    parse_duration_text, AccountInfo, HomePage, MoodChip, PlaylistDetail, SearchResults, Shelf,
-    ShelfItem, ShelfItemKind, ShelfLayout, TimedLyricLine, Track, TrackLyrics,
+    parse_duration_text, AccountInfo, HomePage, MoodChip, PlaylistDetail, RankTrend, SearchResults,
+    Shelf, ShelfItem, ShelfItemKind, ShelfLayout, TimedLyricLine, Track, TrackLyrics,
 };
 use serde_json::Value;
 
@@ -242,6 +242,7 @@ fn parse_section_shelves(sections: &[Value], continuation: &mut Option<String>) 
             let mut items = Vec::new();
             let mut two_row_count = 0usize;
             let mut list_row_count = 0usize;
+            let mut nav_btn_count = 0usize;
 
             if let Some(contents) = carousel.get("contents").and_then(|c| c.as_array()) {
                 for entry in contents {
@@ -258,38 +259,103 @@ fn parse_section_shelves(sections: &[Value], continuation: &mut Option<String>) 
                                 .map(extract_runs_text)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| track.artist_display());
+                            let (rank, rank_trend) = parse_rank_and_trend(list_item);
                             let title = track.title.clone();
                             let thumb = track.thumbnail_url.clone();
                             list_row_count += 1;
-                            items.push(ShelfItem {
+                            let mut si = ShelfItem::simple(
                                 title,
-                                subtitle: full_sub,
-                                thumbnail_url: thumb,
-                                kind: ShelfItemKind::Track(track),
-                            });
+                                full_sub,
+                                thumb,
+                                ShelfItemKind::Track(track),
+                            );
+                            si.rank = rank;
+                            si.rank_trend = rank_trend;
+                            items.push(si);
+                        }
+                    } else if let Some(nav_btn) = entry.get("musicNavigationButtonRenderer") {
+                        if let Some(item) = parse_navigation_button_item(nav_btn) {
+                            nav_btn_count += 1;
+                            items.push(item);
                         }
                     }
                 }
             }
 
             if !items.is_empty() {
-                let is_compact = list_row_count > two_row_count || num_per_col >= 2;
+                let layout = if nav_btn_count > 0 && nav_btn_count >= two_row_count {
+                    ShelfLayout::MoodGrid
+                } else if list_row_count > two_row_count || num_per_col >= 2 {
+                    ShelfLayout::CompactColumns
+                } else {
+                    ShelfLayout::Carousel
+                };
+                let rows_per_column = match layout {
+                    ShelfLayout::MoodGrid | ShelfLayout::CompactColumns => num_per_col.clamp(3, 4),
+                    _ => 1,
+                };
                 shelves.push(Shelf {
                     title,
                     strapline,
                     header_thumbnail_url,
                     more_label,
                     more_browse_id,
-                    layout: if is_compact {
-                        ShelfLayout::CompactColumns
-                    } else {
-                        ShelfLayout::Carousel
-                    },
-                    rows_per_column: if is_compact {
-                        num_per_col.clamp(3, 4)
-                    } else {
-                        1
-                    },
+                    layout,
+                    rows_per_column,
+                    items,
+                });
+            }
+        } else if let Some(grid) = sec.get("gridRenderer") {
+            let title = grid
+                .pointer("/header/gridHeaderRenderer/title")
+                .map(extract_runs_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            let mut items = Vec::new();
+            let mut has_icon_cards = false;
+            let mut has_mood_stripes = false;
+            if let Some(grid_items) = grid.get("items").and_then(|v| v.as_array()) {
+                for entry in grid_items {
+                    if let Some(nav_btn) = entry.get("musicNavigationButtonRenderer") {
+                        if let Some(item) = parse_navigation_button_item(nav_btn) {
+                            if let ShelfItemKind::Category {
+                                ref icon_type,
+                                ref stripe_rgb,
+                                ..
+                            } = item.kind
+                            {
+                                if icon_type.is_some() {
+                                    has_icon_cards = true;
+                                }
+                                if stripe_rgb.is_some() {
+                                    has_mood_stripes = true;
+                                }
+                            }
+                            items.push(item);
+                        }
+                    } else if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
+                        if let Some(item) = parse_two_row_item(two_row) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                let layout = if has_icon_cards && !has_mood_stripes {
+                    ShelfLayout::NavCards
+                } else if has_mood_stripes {
+                    ShelfLayout::MoodGrid
+                } else {
+                    ShelfLayout::Carousel
+                };
+                shelves.push(Shelf {
+                    title,
+                    strapline: None,
+                    header_thumbnail_url: None,
+                    more_label: None,
+                    more_browse_id: None,
+                    layout,
+                    rows_per_column: if layout == ShelfLayout::MoodGrid { 4 } else { 1 },
                     items,
                 });
             }
@@ -309,14 +375,18 @@ fn parse_section_shelves(sections: &[Value], continuation: &mut Option<String>) 
                                 .map(extract_runs_text)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| track.artist_display());
+                            let (rank, rank_trend) = parse_rank_and_trend(list_item);
                             let title = track.title.clone();
                             let thumb = track.thumbnail_url.clone();
-                            items.push(ShelfItem {
+                            let mut si = ShelfItem::simple(
                                 title,
-                                subtitle: full_sub,
-                                thumbnail_url: thumb,
-                                kind: ShelfItemKind::Track(track),
-                            });
+                                full_sub,
+                                thumb,
+                                ShelfItemKind::Track(track),
+                            );
+                            si.rank = rank;
+                            si.rank_trend = rank_trend;
+                            items.push(si);
                         }
                     }
                 }
@@ -339,7 +409,73 @@ fn parse_section_shelves(sections: &[Value], continuation: &mut Option<String>) 
     shelves
 }
 
+fn parse_rank_and_trend(list_item: &Value) -> (Option<String>, RankTrend) {
+    let Some(idx_col) = list_item.pointer("/customIndexColumn/musicCustomIndexColumnRenderer") else {
+        return (None, RankTrend::None);
+    };
+    let rank = idx_col
+        .get("text")
+        .map(extract_runs_text)
+        .filter(|s| !s.is_empty());
+    let icon_type = idx_col
+        .pointer("/icon/iconType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let trend = match icon_type {
+        "ARROW_DROP_UP" => RankTrend::Up,
+        "ARROW_DROP_DOWN" => RankTrend::Down,
+        "ARROW_CHART_NEUTRAL" => RankTrend::Neutral,
+        _ => RankTrend::None,
+    };
+    (rank, trend)
+}
 
+/// Parse a `musicNavigationButtonRenderer` (used for Explore top 3 cards & Moods & genres stripe pills).
+fn parse_navigation_button_item(btn: &Value) -> Option<ShelfItem> {
+    let title = btn.get("buttonText").map(extract_runs_text)?;
+    if title.is_empty() {
+        return None;
+    }
+    let endpoint = btn.pointer("/clickCommand/browseEndpoint");
+    let browse_id = endpoint
+        .and_then(|e| e.get("browseId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let params = endpoint
+        .and_then(|e| e.get("params"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let stripe_rgb = btn
+        .pointer("/solid/leftStripeColor")
+        .and_then(|v| v.as_u64())
+        .map(|argb| {
+            let r = ((argb >> 16) & 0xFF) as u8;
+            let g = ((argb >> 8) & 0xFF) as u8;
+            let b = (argb & 0xFF) as u8;
+            [r, g, b]
+        });
+
+    let icon_type = btn
+        .pointer("/iconStyle/icon/iconType")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    Some(ShelfItem::simple(
+        title,
+        String::new(),
+        None,
+        ShelfItemKind::Category {
+            browse_id,
+            params,
+            stripe_rgb,
+            icon_type,
+        },
+    ))
+}
 
 /// Parse a `musicTwoRowItemRenderer` (used in carousels & library grid).
 pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
@@ -348,9 +484,24 @@ pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
         return None;
     }
     let subtitle = item.get("subtitle").map(extract_runs_text).unwrap_or_default();
-    let thumbnail_url = item
-        .get("thumbnailRenderer")
-        .and_then(extract_best_thumbnail);
+    let aspect = item
+        .get("aspectRatio")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_widescreen = aspect.contains("16_9") || aspect.contains("RECTANGLE");
+    let thumb_crop = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnailCrop")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let crop_circle = thumb_crop.contains("CIRCLE");
+
+    let thumbnail_url = if is_widescreen {
+        item.get("thumbnailRenderer")
+            .and_then(extract_raw_best_thumbnail)
+    } else {
+        item.get("thumbnailRenderer")
+            .and_then(extract_best_thumbnail)
+    };
 
     let nav = item.get("navigationEndpoint");
 
@@ -376,15 +527,13 @@ pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
             file_size_bytes: None,
             audio_format: None,
         };
-        return Some(ShelfItem {
-            title,
-            subtitle,
-            thumbnail_url,
-            kind: ShelfItemKind::Track(track),
-        });
+        let mut si = ShelfItem::simple(title, subtitle, thumbnail_url, ShelfItemKind::Track(track));
+        si.is_widescreen = is_widescreen;
+        si.is_circle = crop_circle;
+        return Some(si);
     }
 
-    // 2. Browseable playlist, album, or artist
+    // 2. Browseable playlist, album, artist, or user profile
     if let Some(browse_id) = nav
         .and_then(|n| n.pointer("/browseEndpoint/browseId"))
         .and_then(|v| v.as_str())
@@ -405,7 +554,10 @@ pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
             ShelfItemKind::Album {
                 browse_id: browse_id.to_string(),
             }
-        } else if page_type.contains("ARTIST") || browse_id.starts_with("UC") {
+        } else if page_type.contains("ARTIST")
+            || page_type.contains("USER_CHANNEL")
+            || browse_id.starts_with("UC")
+        {
             ShelfItemKind::Artist {
                 browse_id: browse_id.to_string(),
             }
@@ -416,12 +568,10 @@ pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
             }
         };
 
-        return Some(ShelfItem {
-            title,
-            subtitle,
-            thumbnail_url,
-            kind,
-        });
+        let mut si = ShelfItem::simple(title, subtitle, thumbnail_url, kind);
+        si.is_widescreen = is_widescreen;
+        si.is_circle = si.is_circle || crop_circle;
+        return Some(si);
     }
 
     // 3. Watch playlist endpoint directly (e.g. Mixes / Radio)
@@ -434,15 +584,18 @@ pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {
         } else {
             format!("VL{playlist_id}")
         };
-        return Some(ShelfItem {
+        let mut si = ShelfItem::simple(
             title,
             subtitle,
             thumbnail_url,
-            kind: ShelfItemKind::Playlist {
+            ShelfItemKind::Playlist {
                 browse_id,
                 playlist_id: Some(playlist_id.to_string()),
             },
-        });
+        );
+        si.is_widescreen = is_widescreen;
+        si.is_circle = crop_circle;
+        return Some(si);
     }
 
     None
@@ -606,12 +759,7 @@ fn parse_responsive_list_shelf_item(item: &Value) -> Option<ShelfItem> {
         }
     };
 
-    Some(ShelfItem {
-        title,
-        subtitle,
-        thumbnail_url,
-        kind,
-    })
+    Some(ShelfItem::simple(title, subtitle, thumbnail_url, kind))
 }
 
 /// Helper to push a parsed `musicResponsiveListItemRenderer` into `SearchResults`.
@@ -646,6 +794,7 @@ fn push_search_list_item(out: &mut SearchResults, li: &Value, shelf_title_hint: 
                     out.tracks.push(t.clone());
                 }
             }
+            ShelfItemKind::Category { .. } => {}
         }
     }
 }
@@ -701,12 +850,12 @@ pub fn parse_search_results(root: &Value, query: &str) -> SearchResults {
                     audio_format: None,
                 };
                 if out.top_result.is_none() {
-                    out.top_result = Some(ShelfItem {
+                    out.top_result = Some(ShelfItem::simple(
                         title,
                         subtitle,
-                        thumbnail_url: thumb,
-                        kind: ShelfItemKind::Track(track.clone()),
-                    });
+                        thumb,
+                        ShelfItemKind::Track(track.clone()),
+                    ));
                 }
                 out.tracks.push(track);
             } else if let Some(bid) = browse_id {
@@ -715,11 +864,11 @@ pub fn parse_search_results(root: &Value, query: &str) -> SearchResults {
                     .or_else(|| card.pointer("/onTap/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let item = ShelfItem {
+                let item = ShelfItem::simple(
                     title,
                     subtitle,
-                    thumbnail_url: thumb,
-                    kind: if page_type.contains("ALBUM") || bid.starts_with("MPREb_") {
+                    thumb,
+                    if page_type.contains("ALBUM") || bid.starts_with("MPREb_") {
                         ShelfItemKind::Album {
                             browse_id: bid.to_string(),
                         }
@@ -733,7 +882,7 @@ pub fn parse_search_results(root: &Value, query: &str) -> SearchResults {
                             playlist_id: None,
                         }
                     },
-                };
+                );
                 if out.top_result.is_none() {
                     out.top_result = Some(item.clone());
                 }
@@ -763,12 +912,12 @@ pub fn parse_search_results(root: &Value, query: &str) -> SearchResults {
                     audio_format: None,
                 };
                 if out.top_result.is_none() {
-                    out.top_result = Some(ShelfItem {
+                    out.top_result = Some(ShelfItem::simple(
                         title,
                         subtitle,
-                        thumbnail_url: thumb,
-                        kind: ShelfItemKind::Track(track.clone()),
-                    });
+                        thumb,
+                        ShelfItemKind::Track(track.clone()),
+                    ));
                 }
                 out.tracks.push(track);
             }
@@ -869,12 +1018,12 @@ pub fn parse_search_suggestions(root: &Value, input: &str) -> crate::model::Sear
                         .map(extract_runs_text)
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| track.artist_display());
-                    out.items.push(ShelfItem {
-                        title: track.title.clone(),
+                    out.items.push(ShelfItem::simple(
+                        track.title.clone(),
                         subtitle,
-                        thumbnail_url: track.thumbnail_url.clone(),
-                        kind: ShelfItemKind::Track(track),
-                    });
+                        track.thumbnail_url.clone(),
+                        ShelfItemKind::Track(track),
+                    ));
                 } else if let Some(item) = parse_responsive_list_shelf_item(li) {
                     out.items.push(item);
                 }

@@ -78,6 +78,15 @@ pub fn parse_duration_text(text: &str) -> Option<u64> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum RankTrend {
+    #[default]
+    None,
+    Up,
+    Down,
+    Neutral,
+}
+
 /// An item displayed on Home/Explore/Library shelves.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShelfItem {
@@ -85,6 +94,35 @@ pub struct ShelfItem {
     pub subtitle: String,
     pub thumbnail_url: Option<String>,
     pub kind: ShelfItemKind,
+    #[serde(default)]
+    pub is_widescreen: bool,
+    #[serde(default)]
+    pub is_circle: bool,
+    #[serde(default)]
+    pub rank: Option<String>,
+    #[serde(default)]
+    pub rank_trend: RankTrend,
+}
+
+impl ShelfItem {
+    pub fn simple(
+        title: String,
+        subtitle: String,
+        thumbnail_url: Option<String>,
+        kind: ShelfItemKind,
+    ) -> Self {
+        let is_circle = matches!(kind, ShelfItemKind::Artist { .. });
+        Self {
+            title,
+            subtitle,
+            thumbnail_url,
+            kind,
+            is_widescreen: false,
+            is_circle,
+            rank: None,
+            rank_trend: RankTrend::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +131,12 @@ pub enum ShelfItemKind {
     Playlist { browse_id: String, playlist_id: Option<String> },
     Album { browse_id: String },
     Artist { browse_id: String },
+    Category {
+        browse_id: String,
+        params: Option<String>,
+        stripe_rgb: Option<[u8; 3]>,
+        icon_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -100,6 +144,8 @@ pub enum ShelfLayout {
     #[default]
     Carousel,
     CompactColumns,
+    NavCards,
+    MoodGrid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,8 +258,11 @@ pub struct OfflinePlaylist {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LibraryData {
+    pub landing_items: Vec<ShelfItem>,
     pub liked_tracks: Vec<Track>,
     pub playlists: Vec<ShelfItem>,
+    pub albums: Vec<ShelfItem>,
+    pub artists: Vec<ShelfItem>,
     pub history_tracks: Vec<Track>,
 }
 

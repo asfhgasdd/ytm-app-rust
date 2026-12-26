@@ -192,6 +192,15 @@ impl ImageCache {
         self.get_or_load_sized(local_path, url, 184, CacheTier::Card, "std", false)
     }
 
+    /// Widescreen 16:9 thumbnail (`320×180`, ~230 KB) for Explore "New music videos" cards.
+    pub fn get_or_load_wide(
+        &mut self,
+        local_path: Option<&Path>,
+        url: Option<&str>,
+    ) -> Option<TextureHandle> {
+        self.get_or_load_sized(local_path, url, 320, CacheTier::Card, "wide", false)
+    }
+
     /// Full Retina hero artwork (`544×544`) for Playlist cover & Now Playing view,
     /// also generating its silky `96×96` blurred cover backdrop automatically.
     pub fn get_or_load_hi_res(
@@ -267,6 +276,7 @@ impl ImageCache {
         let http = self.http.clone();
         let offline = self.offline_mode;
 
+        let is_wide = prefix == "wide";
         self.rt.spawn(async move {
             let bytes = load_image_bytes(
                 &http,
@@ -278,7 +288,11 @@ impl ImageCache {
             .await;
             let (thumb, backdrop) = match bytes {
                 Some(b) => {
-                    let t = decode_and_resize(&b, max_dim);
+                    let t = if is_wide {
+                        decode_and_resize_wide(&b, max_dim, (max_dim * 9) / 16)
+                    } else {
+                        decode_and_resize(&b, max_dim)
+                    };
                     let bd = if build_backdrop {
                         t.as_ref().map(make_blurred_backdrop)
                     } else {
@@ -480,6 +494,32 @@ async fn load_image_bytes(
         let _ = fs::write(cp, &bytes);
     }
     Some(bytes)
+}
+
+/// Decode JPEG/PNG/WebP and center-crop to exact 16:9 widescreen (for New music videos).
+pub fn decode_and_resize_wide(bytes: &[u8], target_w: u32, target_h: u32) -> Option<DecodedThumb> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let desired_aspect = target_w as f32 / target_h.max(1) as f32;
+    let cur_aspect = w as f32 / h.max(1) as f32;
+    let cropped = if cur_aspect > desired_aspect + 0.02 {
+        let new_w = ((h as f32 * desired_aspect).round() as u32).clamp(1, w);
+        let x = (w - new_w) / 2;
+        img.crop_imm(x, 0, new_w, h)
+    } else if cur_aspect + 0.02 < desired_aspect {
+        let new_h = ((w as f32 / desired_aspect).round() as u32).clamp(1, h);
+        let y = (h - new_h) / 2;
+        img.crop_imm(0, y, w, new_h)
+    } else {
+        img
+    };
+    let resized = cropped.resize_exact(target_w, target_h, image::imageops::FilterType::CatmullRom);
+    let rgba_img = resized.to_rgba8();
+    Some(DecodedThumb {
+        width: rgba_img.width() as usize,
+        height: rgba_img.height() as usize,
+        rgba: rgba_img.into_raw(),
+    })
 }
 
 /// Decode JPEG/PNG/WebP, center-crop to square, and resize cleanly with CatmullRom.

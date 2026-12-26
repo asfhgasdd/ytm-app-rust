@@ -48,6 +48,10 @@ pub enum Icon {
     Vote,
     Copy,
     PersonAdd,
+    NewReleases,
+    Charts,
+    Moods,
+    History,
 }
 
 /// Draw the official YouTube Music logo (`assets/ytm_logo_144.png`) cached as a tiny CPU texture.
@@ -528,6 +532,47 @@ pub fn paint_icon(p: &Painter, c: Pos2, size: f32, icon: Icon, color: Color32) {
             // Small `+`
             p.line_segment([pos2(c.x + s * 0.50, c.y + s * 0.20), pos2(c.x + s * 0.50, c.y + s * 0.72)], st);
             p.line_segment([pos2(c.x + s * 0.24, c.y + s * 0.46), pos2(c.x + s * 0.76, c.y + s * 0.46)], st);
+        }
+        Icon::NewReleases => {
+            // Scalloped starburst badge with music note inside ("New releases")
+            p.circle_stroke(c, s * 0.72, st);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                p.line_segment(
+                    [pos2(c.x + cos * s * 0.72, c.y + sin * s * 0.72), pos2(c.x + cos * s * 0.88, c.y + sin * s * 0.88)],
+                    Stroke::new(sw * 1.1, color),
+                );
+            }
+            p.circle_filled(pos2(c.x - s * 0.12, c.y + s * 0.22), s * 0.15, color);
+            p.line_segment([pos2(c.x + s * 0.02, c.y + s * 0.20), pos2(c.x + s * 0.02, c.y - s * 0.34)], st);
+            p.line_segment([pos2(c.x + s * 0.02, c.y - s * 0.34), pos2(c.x + s * 0.28, c.y - s * 0.24)], st);
+        }
+        Icon::Charts => {
+            // Upward trending zig-zag chart arrow ("Charts")
+            p.line_segment([pos2(c.x - s * 0.74, c.y + s * 0.46), pos2(c.x - s * 0.20, c.y - s * 0.10)], st);
+            p.line_segment([pos2(c.x - s * 0.20, c.y - s * 0.10), pos2(c.x + s * 0.12, c.y + s * 0.22)], st);
+            p.line_segment([pos2(c.x + s * 0.12, c.y + s * 0.22), pos2(c.x + s * 0.72, c.y - s * 0.42)], st);
+            // Arrowhead at top-right
+            p.line_segment([pos2(c.x + s * 0.32, c.y - s * 0.42), pos2(c.x + s * 0.72, c.y - s * 0.42)], st);
+            p.line_segment([pos2(c.x + s * 0.72, c.y - s * 0.42), pos2(c.x + s * 0.72, c.y - s * 0.02)], st);
+        }
+        Icon::Moods => {
+            // Friendly smiley face ("Moods & genres")
+            p.circle_stroke(c, s * 0.76, st);
+            let er = (size * 0.09).clamp(1.3, 2.2);
+            p.circle_filled(pos2(c.x - s * 0.26, c.y - s * 0.18), er, color);
+            p.circle_filled(pos2(c.x + s * 0.26, c.y - s * 0.18), er, color);
+            // Smile curve
+            p.line_segment([pos2(c.x - s * 0.34, c.y + s * 0.14), pos2(c.x - s * 0.14, c.y + s * 0.34)], st);
+            p.line_segment([pos2(c.x - s * 0.14, c.y + s * 0.34), pos2(c.x + s * 0.14, c.y + s * 0.34)], st);
+            p.line_segment([pos2(c.x + s * 0.14, c.y + s * 0.34), pos2(c.x + s * 0.34, c.y + s * 0.14)], st);
+        }
+        Icon::History => {
+            // Clock with hands ("History")
+            p.circle_stroke(c, s * 0.74, st);
+            p.line_segment([c, pos2(c.x, c.y - s * 0.42)], st);
+            p.line_segment([c, pos2(c.x + s * 0.34, c.y + s * 0.16)], st);
         }
     }
 }
