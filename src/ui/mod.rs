@@ -11,8 +11,8 @@ use crate::discord_rpc::{DiscordRpcManager, PresenceUpdate};
 use crate::hotkeys::{winit_key_to_combo, GlobalHotkeyManager};
 use crate::images::ImageCache;
 use crate::model::{
-    format_duration, AccountInfo, LibraryData, PlaylistDetail, RepeatMode, SearchFilter,
-    SearchResults, Shelf, ShelfItemKind, Track, TrackLyrics,
+    format_duration, AccountInfo, HomePage, LibraryData, MoodChip, PlaylistDetail, RepeatMode,
+    SearchFilter, SearchResults, Shelf, ShelfItemKind, Track, TrackLyrics,
 };
 use crate::offline::{OfflineEvent, OfflineManager};
 use crate::popup::{PopupAction, PopupPayload, SongPopupManager};
@@ -49,7 +49,16 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 enum AsyncMsg {
-    HomeLoaded(Result<Vec<Shelf>, String>),
+    HomeLoaded {
+        request_id: u64,
+        result: Result<HomePage, String>,
+    },
+    HomeContinuationLoaded {
+        request_id: u64,
+        shelves: Vec<Shelf>,
+        continuation: Option<String>,
+        done: bool,
+    },
     ExploreLoaded(Result<Vec<Shelf>, String>),
     SearchLoaded(Result<SearchResults, String>),
     SearchSuggestionsLoaded(crate::model::SearchSuggestions),
@@ -141,9 +150,15 @@ struct YtmApp {
     library_subtab: LibrarySubTab,
     settings_subtab: SettingsSubTab,
     home_loading: bool,
+    home_loading_more: bool,
+    home_request_id: u64,
+    home_chips: Vec<MoodChip>,
     home_shelves: Vec<Shelf>,
+    home_continuation: Option<String>,
+    home_backdrop_url: Option<String>,
     home_error: Option<String>,
     active_mood: Option<String>,
+    active_mood_params: Option<String>,
     explore_loading: bool,
     explore_shelves: Vec<Shelf>,
     search_input: String,
@@ -288,9 +303,15 @@ impl YtmApp {
             library_subtab: LibrarySubTab::Playlists,
             settings_subtab: SettingsSubTab::Account,
             home_loading: false,
+            home_loading_more: false,
+            home_request_id: 0,
+            home_chips: Vec::new(),
             home_shelves: Vec::new(),
+            home_continuation: None,
+            home_backdrop_url: None,
             home_error: None,
             active_mood: None,
+            active_mood_params: None,
             explore_loading: false,
             explore_shelves: Vec::new(),
             search_input: String::new(),
@@ -367,16 +388,96 @@ impl YtmApp {
     }
 
     fn trigger_load_home(&mut self) {
+        self.trigger_load_home_with_params(self.active_mood_params.clone());
+    }
+
+    fn trigger_load_home_with_params(&mut self, params: Option<String>) {
         if self.settings.offline_mode {
             return;
         }
+        self.home_request_id += 1;
+        let req_id = self.home_request_id;
         self.home_loading = true;
+        self.home_loading_more = false;
         self.home_error = None;
+        self.home_continuation = None;
         let ytm = self.ytm.clone();
         let tx = self.async_tx.clone();
         self.rt.spawn(async move {
-            let res = ytm.get_home().await;
-            let _ = tx.send(AsyncMsg::HomeLoaded(res));
+            let res = ytm.get_home_page(params.as_deref()).await;
+            let mut next_cont = res.as_ref().ok().and_then(|p| p.continuation.clone());
+            let _ = tx.send(AsyncMsg::HomeLoaded {
+                request_id: req_id,
+                result: res,
+            });
+
+            // Automatically stream the next 5 continuation batches so Home has ALL ~12+ shelves
+            // (Listen again, Song mixes, New releases, Forgotten favorites, Mixed for you,
+            //  Long listens, Your daily discover, Trending community playlists, etc.)!
+            let mut seen = std::collections::HashSet::new();
+            for page_i in 0..5 {
+                let Some(tok) = next_cont.take() else {
+                    break;
+                };
+                if !seen.insert(tok.clone()) {
+                    break;
+                }
+                match ytm.get_home_continuation(&tok).await {
+                    Ok((more_shelves, following)) => {
+                        let is_last = following.is_none() || page_i == 4;
+                        next_cont = following.clone();
+                        let _ = tx.send(AsyncMsg::HomeContinuationLoaded {
+                            request_id: req_id,
+                            shelves: more_shelves,
+                            continuation: following,
+                            done: is_last,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = tx.send(AsyncMsg::HomeContinuationLoaded {
+                            request_id: req_id,
+                            shelves: Vec::new(),
+                            continuation: None,
+                            done: true,
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        self.needs_repaint = true;
+    }
+
+    fn trigger_load_more_home(&mut self) {
+        if self.settings.offline_mode || self.home_loading || self.home_loading_more {
+            return;
+        }
+        let Some(tok) = self.home_continuation.take() else {
+            return;
+        };
+        self.home_loading_more = true;
+        let req_id = self.home_request_id;
+        let ytm = self.ytm.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            match ytm.get_home_continuation(&tok).await {
+                Ok((more_shelves, following)) => {
+                    let _ = tx.send(AsyncMsg::HomeContinuationLoaded {
+                        request_id: req_id,
+                        shelves: more_shelves,
+                        continuation: following,
+                        done: true,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(AsyncMsg::HomeContinuationLoaded {
+                        request_id: req_id,
+                        shelves: Vec::new(),
+                        continuation: None,
+                        done: true,
+                    });
+                }
+            }
         });
         self.needs_repaint = true;
     }
@@ -872,14 +973,41 @@ impl YtmApp {
         while let Ok(msg) = self.async_rx.try_recv() {
             self.needs_repaint = true;
             match msg {
-                AsyncMsg::HomeLoaded(res) => {
+                AsyncMsg::HomeLoaded { request_id, result } => {
+                    if request_id != self.home_request_id {
+                        continue;
+                    }
                     self.home_loading = false;
-                    match res {
-                        Ok(shelves) => {
-                            self.home_shelves = shelves;
+                    match result {
+                        Ok(page) => {
+                            if !page.chips.is_empty() {
+                                self.home_chips = page.chips;
+                            }
+                            self.home_shelves = page.shelves;
+                            self.home_continuation = page.continuation;
+                            self.home_loading_more = self.home_continuation.is_some();
+                            self.home_backdrop_url = page.backdrop_url;
                             self.home_error = None;
                         }
-                        Err(e) => self.home_error = Some(e),
+                        Err(e) => {
+                            self.home_loading_more = false;
+                            self.home_error = Some(e);
+                        }
+                    }
+                }
+                AsyncMsg::HomeContinuationLoaded {
+                    request_id,
+                    shelves,
+                    continuation,
+                    done,
+                } => {
+                    if request_id != self.home_request_id {
+                        continue;
+                    }
+                    self.home_shelves.extend(shelves);
+                    self.home_continuation = continuation;
+                    if done {
+                        self.home_loading_more = false;
                     }
                 }
                 AsyncMsg::ExploreLoaded(res) => {
@@ -1492,6 +1620,32 @@ impl YtmApp {
                     self.save_settings();
                 }
                 UiIntent::RefreshHome => self.trigger_load_home(),
+                UiIntent::SelectHomeMood(chip_opt) => {
+                    match chip_opt {
+                        Some(chip) => {
+                            self.active_mood = Some(chip.label.clone());
+                            self.active_mood_params = Some(chip.params.clone());
+                            // Mark selected chip immediately for crisp instant feedback
+                            for c in &mut self.home_chips {
+                                c.is_selected = c.label == chip.label;
+                            }
+                            self.home_shelves.clear();
+                            self.home_backdrop_url = None;
+                            self.trigger_load_home_with_params(Some(chip.params));
+                        }
+                        None => {
+                            self.active_mood = None;
+                            self.active_mood_params = None;
+                            for c in &mut self.home_chips {
+                                c.is_selected = false;
+                            }
+                            self.home_shelves.clear();
+                            self.home_backdrop_url = None;
+                            self.trigger_load_home_with_params(None);
+                        }
+                    }
+                }
+                UiIntent::LoadMoreHome => self.trigger_load_more_home(),
                 UiIntent::RefreshExplore => self.trigger_load_explore(),
                 UiIntent::RunSearch { query, filter } => self.trigger_search(query, filter),
                 UiIntent::RefreshLibrary => self.trigger_load_library(),
@@ -1749,6 +1903,10 @@ impl YtmApp {
                     t.thumbnail_url.as_deref(),
                 )
             })
+        } else if self.active_tab == NavTab::Home {
+            self.home_backdrop_url
+                .as_deref()
+                .and_then(|u| self.images.get_blurred_backdrop(None, Some(u)))
         } else if self.active_tab == NavTab::Playlist {
             self.playlist_detail
                 .as_ref()
@@ -2654,7 +2812,11 @@ impl YtmApp {
                         search_loading: self.search_loading,
                         search_results: self.search_results.as_ref(),
                         home_loading: self.home_loading,
+                        home_loading_more: self.home_loading_more,
+                        home_has_more: self.home_continuation.is_some(),
+                        home_chips: &self.home_chips,
                         home_shelves: &self.home_shelves,
+                        home_backdrop_url: self.home_backdrop_url.as_deref(),
                         home_error: self.home_error.as_deref(),
                         active_mood: &mut self.active_mood,
                         explore_loading: self.explore_loading,
@@ -3340,6 +3502,7 @@ impl ApplicationHandler for YtmApp {
         let recently_interacting = self.last_interaction.elapsed() < Duration::from_millis(350);
         let has_pending_suggest = self.pending_suggest.is_some();
         let has_skeleton = self.home_loading
+            || self.home_loading_more
             || self.explore_loading
             || self.search_loading
             || self.library_loading

@@ -4,8 +4,8 @@ use crate::config::{
 use crate::hotkeys::HotkeyRegistrationReport;
 use crate::images::ImageCache;
 use crate::model::{
-    AudioQuality, LibraryData, PlaylistDetail, SearchFilter, SearchResults, Shelf, ShelfItem,
-    ShelfItemKind, Track, TrackLyrics,
+    AudioQuality, LibraryData, MoodChip, PlaylistDetail, SearchFilter, SearchResults, Shelf,
+    ShelfItem, ShelfItemKind, ShelfLayout, Track, TrackLyrics,
 };
 use crate::offline::{format_bytes, OfflineManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
@@ -112,6 +112,8 @@ pub enum UiIntent {
     DeletePlaylist { browse_id: String, title: String },
     TogglePinPlaylist(String),
     RefreshHome,
+    SelectHomeMood(Option<MoodChip>),
+    LoadMoreHome,
     RefreshExplore,
     RunSearch { query: String, filter: SearchFilter },
     RefreshLibrary,
@@ -176,7 +178,11 @@ pub struct ViewCtx<'a> {
     pub search_loading: bool,
     pub search_results: Option<&'a SearchResults>,
     pub home_loading: bool,
+    pub home_loading_more: bool,
+    pub home_has_more: bool,
+    pub home_chips: &'a [MoodChip],
     pub home_shelves: &'a [Shelf],
+    pub home_backdrop_url: Option<&'a str>,
     pub home_error: Option<&'a str>,
     pub active_mood: &'a mut Option<String>,
     pub explore_loading: bool,
@@ -217,7 +223,7 @@ pub fn ytm_outline_pill_btn(ui: &mut Ui, label: &str) -> egui::Response {
     )
 }
 
-/// Frameless YouTube Music desktop square artwork item (no boxy gray card border).
+/// Frameless YouTube Music desktop square/circle artwork card (2-line titles + centered Play on songs).
 fn render_ytm_shelf_item(
     ui: &mut Ui,
     item: &ShelfItem,
@@ -225,8 +231,8 @@ fn render_ytm_shelf_item(
     images: &mut ImageCache,
     intents: &mut Vec<UiIntent>,
 ) {
-    let art_size = 168.0;
-    let card_size = Vec2::new(art_size, art_size + 52.0);
+    let art_size = 176.0_f32;
+    let card_size = Vec2::new(art_size, art_size + 68.0);
     // Viewport visibility culling: skip loading/decoding/painting cards scrolled outside the viewport
     // (with 220px lookahead margin so scrolling in is instant and off-screen cards never thrash cache!)
     let expected_rect = egui::Rect::from_min_size(ui.cursor().min, card_size);
@@ -236,7 +242,8 @@ fn render_ytm_shelf_item(
     }
 
     let is_artist = matches!(item.kind, ShelfItemKind::Artist { .. });
-    let rounding = if is_artist { (art_size * 0.5) as u8 } else { 12 };
+    let is_track = matches!(item.kind, ShelfItemKind::Track(_));
+    let rounding = if is_artist { (art_size * 0.5) as u8 } else { 10 };
 
     ui.allocate_ui_with_layout(
         card_size,
@@ -249,27 +256,59 @@ fn render_ytm_shelf_item(
                 Vec2::splat(art_size),
                 rounding,
                 accent,
-                true,
+                !is_track,
             );
 
+            // Real desktop music.youtube.com shows a crisp centered white Play triangle on Song cards!
+            if is_track {
+                if art_resp.hovered() {
+                    ui.painter().rect_filled(
+                        art_resp.rect,
+                        CornerRadius::same(rounding),
+                        Color32::from_rgba_premultiplied(0, 0, 0, 95),
+                    );
+                }
+                let p = ui.painter();
+                let c = art_resp.rect.center();
+                p.circle_filled(c, 22.0, Color32::from_rgba_premultiplied(0, 0, 0, 85));
+                paint_icon(p, c, 24.0, Icon::Play, Color32::WHITE);
+            }
+
             ui.add_space(7.0);
-            let title_resp = ui.add(
-                egui::Label::new(
-                    RichText::new(&item.title)
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                )
-                .truncate()
-                .sense(Sense::click()),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&item.subtitle)
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                )
-                .truncate(),
+            let title_txt = truncate_str(&item.title, 42);
+            let sub_txt = truncate_str(&item.subtitle, 46);
+
+            let title_resp = ui.allocate_ui_with_layout(
+                Vec2::new(art_size, 34.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title_txt)
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    )
+                },
+            )
+            .inner;
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(art_size, 26.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(sub_txt)
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                },
             );
 
             if art_resp.clicked() || title_resp.clicked() {
@@ -291,6 +330,165 @@ fn render_ytm_shelf_item(
             }
         },
     );
+}
+
+/// 4-row vertical compact song column matching real desktop `music.youtube.com`
+/// "Song mixes", "Quick picks", and "Long listens" shelves!
+fn render_ytm_compact_column(
+    ui: &mut Ui,
+    col_items: &[ShelfItem],
+    rows_per_col: usize,
+    accent: Color32,
+    images: &mut ImageCache,
+    intents: &mut Vec<UiIntent>,
+) {
+    let col_w = 368.0_f32;
+    let row_h = 60.0_f32;
+    let col_h = row_h * (rows_per_col.max(1) as f32);
+    let col_size = Vec2::new(col_w, col_h);
+
+    let expected_rect = egui::Rect::from_min_size(ui.cursor().min, col_size);
+    if !ui.clip_rect().expand(260.0).intersects(expected_rect) {
+        ui.allocate_exact_size(col_size, Sense::hover());
+        return;
+    }
+
+    ui.allocate_ui_with_layout(col_size, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for item in col_items {
+            let r_rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(col_w, row_h - 2.0));
+            let row_hovered = ui.rect_contains_pointer(r_rect);
+            let row_bg = if row_hovered {
+                Color32::from_rgba_premultiplied(16, 16, 16, 16)
+            } else {
+                Color32::TRANSPARENT
+            };
+
+            let mut clicked = false;
+            Frame::new()
+                .fill(row_bg)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 12.0);
+                    ui.horizontal(|ui| {
+                        let tex = images.get_or_load_row(None, item.thumbnail_url.as_deref());
+                        let art_resp = draw_thumb(ui, tex.as_ref(), Vec2::splat(48.0), 6, accent, false);
+                        if row_hovered {
+                            ui.painter().rect_filled(
+                                art_resp.rect,
+                                CornerRadius::same(6),
+                                Color32::from_rgba_premultiplied(0, 0, 0, 125),
+                            );
+                            paint_icon(ui.painter(), art_resp.rect.center(), 18.0, Icon::Play, Color32::WHITE);
+                        }
+                        if art_resp.clicked() {
+                            clicked = true;
+                        }
+                        ui.add_space(8.0);
+
+                        let dur_text = match &item.kind {
+                            ShelfItemKind::Track(t) => t
+                                .duration_text
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string()),
+                            _ => None,
+                        };
+                        let right_reserve = if row_hovered {
+                            64.0
+                        } else if dur_text.is_some() {
+                            54.0
+                        } else {
+                            8.0
+                        };
+                        let text_w = (col_w - 12.0 - 48.0 - 16.0 - right_reserve).max(110.0);
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 46.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.add_space(4.0);
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&item.title)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked = true;
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&item.subtitle)
+                                            .size(12.5)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if row_hovered {
+                                if let ShelfItemKind::Track(track) = &item.kind {
+                                    if icon_button(
+                                        ui,
+                                        Icon::Downloads,
+                                        14.0,
+                                        26.0,
+                                        TEXT_SECONDARY,
+                                        Color32::WHITE,
+                                        "Download",
+                                    )
+                                    .clicked()
+                                    {
+                                        intents.push(UiIntent::DownloadTrack(track.clone()));
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        Icon::QueueAdd,
+                                        14.0,
+                                        26.0,
+                                        TEXT_SECONDARY,
+                                        Color32::WHITE,
+                                        "Add to queue",
+                                    )
+                                    .clicked()
+                                    {
+                                        intents.push(UiIntent::AddToQueue(track.clone()));
+                                    }
+                                }
+                            } else if let Some(ref dt) = dur_text {
+                                ui.label(RichText::new(dt).size(12.0).color(TEXT_MUTED));
+                            }
+                        });
+                    });
+                });
+
+            if clicked {
+                match &item.kind {
+                    ShelfItemKind::Track(track) => intents.push(UiIntent::PlayTrack {
+                        track: track.clone(),
+                        start_radio: true,
+                    }),
+                    ShelfItemKind::Playlist { browse_id, .. }
+                    | ShelfItemKind::Album { browse_id }
+                    | ShelfItemKind::Artist { browse_id } => {
+                        intents.push(UiIntent::OpenBrowse {
+                            browse_id: browse_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Exact desktop `music.youtube.com` filter/mood chip (`8px` rounded rectangle).
@@ -329,20 +527,46 @@ fn render_shelves_list(
         let offset_id = scroll_id.with("target_x");
         let mut target_x: Option<f32> = ui.ctx().data(|d| d.get_temp(offset_id));
 
+        let is_compact = shelf.layout == ShelfLayout::CompactColumns;
+        let rows_per_col = shelf.rows_per_column.max(4);
+        let num_cols = if is_compact {
+            shelf.items.len().div_ceil(rows_per_col)
+        } else {
+            shelf.items.len()
+        };
+        let col_stride = if is_compact { 388.0_f32 } else { 192.0_f32 };
+
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&shelf.title)
-                    .size(24.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
+            // Optional circular header avatar (DRISSBIX / Hatsune Miku / DJ Javi26!)
+            if let Some(ref thumb_url) = shelf.header_thumbnail_url {
+                let av = images.get_or_load_row(None, Some(thumb_url.as_str()));
+                draw_thumb(ui, av.as_ref(), Vec2::splat(44.0), 22, accent, false);
+                ui.add_space(12.0);
+            }
+
+            ui.vertical(|ui| {
+                if let Some(ref strap) = shelf.strapline {
+                    ui.label(
+                        RichText::new(strap.to_uppercase())
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                ui.label(
+                    RichText::new(&shelf.title)
+                        .size(26.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let step = (ui.available_width() * 0.65).clamp(340.0, 740.0);
+                let step = (ui.available_width() * 0.72).clamp(360.0, 780.0);
                 let cur_x: f32 = ui
                     .ctx()
                     .data(|d| d.get_temp(scroll_id.with("cur_x")))
                     .unwrap_or(0.0);
-                let max_x: f32 = ((shelf.items.len() as f32) * 184.0 - ui.available_width()).max(0.0);
+                let max_x: f32 = ((num_cols as f32) * col_stride - ui.available_width()).max(0.0);
 
                 // Circular `>` next arrow button (exact desktop music.youtube.com!)
                 let next_btn = egui::Button::new(
@@ -371,6 +595,54 @@ fn render_shelves_list(
                 if ui.add(prev_btn).on_hover_text("Scroll left").clicked() {
                     target_x = Some((cur_x - step).max(0.0));
                 }
+
+                // Optional `Play all` or `More` pill button matching desktop YTM!
+                let more_lbl = shelf.more_label.as_deref().or_else(|| {
+                    if is_compact {
+                        Some("Play all")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(lbl) = more_lbl {
+                    ui.add_space(6.0);
+                    let pill = egui::Button::new(
+                        RichText::new(lbl).size(12.5).strong().color(TEXT_PRIMARY),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(66, 66, 66)))
+                    .corner_radius(CornerRadius::same(16))
+                    .min_size(Vec2::new(56.0, 30.0));
+                    if ui.add(pill).clicked() {
+                        if lbl.eq_ignore_ascii_case("play all") || shelf.more_browse_id.is_none() {
+                            let tracks: Vec<Track> = shelf
+                                .items
+                                .iter()
+                                .filter_map(|it| match &it.kind {
+                                    ShelfItemKind::Track(t) => Some(t.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !tracks.is_empty() {
+                                intents.push(UiIntent::PlayList {
+                                    tracks,
+                                    start_index: 0,
+                                    shuffle: false,
+                                });
+                            } else if let Some(ref bid) = shelf.more_browse_id {
+                                intents.push(UiIntent::OpenBrowse {
+                                    browse_id: bid.clone(),
+                                });
+                            } else if max_x > 4.0 {
+                                target_x = Some((cur_x + step).min(max_x));
+                            }
+                        } else if let Some(ref bid) = shelf.more_browse_id {
+                            intents.push(UiIntent::OpenBrowse {
+                                browse_id: bid.clone(),
+                            });
+                        }
+                    }
+                }
             });
         });
         ui.add_space(12.0);
@@ -381,16 +653,23 @@ fn render_shelves_list(
             ui.ctx().data_mut(|d| d.remove::<f32>(offset_id));
         }
         let out = sa.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for item in &shelf.items {
-                    render_ytm_shelf_item(ui, item, accent, images, intents);
-                    ui.add_space(16.0);
+            ui.horizontal_top(|ui| {
+                if is_compact {
+                    for chunk in shelf.items.chunks(rows_per_col) {
+                        render_ytm_compact_column(ui, chunk, rows_per_col, accent, images, intents);
+                        ui.add_space(20.0);
+                    }
+                } else {
+                    for item in &shelf.items {
+                        render_ytm_shelf_item(ui, item, accent, images, intents);
+                        ui.add_space(16.0);
+                    }
                 }
             });
         });
         ui.ctx()
             .data_mut(|d| d.insert_temp(scroll_id.with("cur_x"), out.state.offset.x));
-        ui.add_space(28.0);
+        ui.add_space(32.0);
     }
 }
 
@@ -457,62 +736,109 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
         return;
     }
 
-    // Authentic desktop YTM mood filter chips row at top of Home (`8px` rounded rectangles)
-    ui.horizontal_wrapped(|ui| {
-        for &mood in MOOD_CHIPS {
-            let active = v.active_mood.as_deref() == Some(mood);
-            if ytm_filter_chip(ui, mood, active).clicked() {
-                if active {
-                    *v.active_mood = None;
-                } else {
-                    *v.active_mood = Some(mood.to_string());
-                    *v.search_input = format!("{mood} music");
-                    intents.push(UiIntent::RunSearch {
-                        query: format!("{mood} music"),
-                        filter: SearchFilter::All,
-                    });
+    // Paint Home / Mood banner backdrop seamlessly across the top hero (e.g. Workout hoop, subtle tint!)
+    if let Some(bd_url) = v.home_backdrop_url {
+        if let Some(bd) = v.images.get_blurred_backdrop(None, Some(bd_url)) {
+            let full_rect = ui.max_rect();
+            let total_h = v.backdrop_total_h;
+            let bd_rect = egui::Rect::from_min_size(
+                egui::pos2(full_rect.left() - 32.0, full_rect.top() - 20.0),
+                Vec2::new(full_rect.width() + 64.0, (total_h - 64.0).max(200.0)),
+            );
+            paint_blurred_cover_backdrop(ui.painter(), bd_rect, &bd, 64.0 / total_h, 1.0);
+        }
+    }
+
+    let mut sa = ScrollArea::vertical()
+        .id_salt("home_main_vertical_scroll")
+        .auto_shrink([false, false]);
+    if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("home_reset_scroll"))).unwrap_or(false) {
+        sa = sa.vertical_scroll_offset(0.0);
+        ui.ctx().data_mut(|d| d.remove::<bool>(egui::Id::new("home_reset_scroll")));
+    }
+
+    let scroll_out = sa.show(ui, |ui| {
+        // Authentic desktop YTM mood filter chips from FEmusic_home (scrolls naturally with Home!)
+        ui.horizontal_wrapped(|ui| {
+            if !v.home_chips.is_empty() {
+                for chip in v.home_chips {
+                    let active =
+                        chip.is_selected || v.active_mood.as_deref() == Some(chip.label.as_str());
+                    if ytm_filter_chip(ui, &chip.label, active).clicked() {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(egui::Id::new("home_reset_scroll"), true));
+                        if active {
+                            *v.active_mood = None;
+                            intents.push(UiIntent::SelectHomeMood(None));
+                        } else {
+                            *v.active_mood = Some(chip.label.clone());
+                            intents.push(UiIntent::SelectHomeMood(Some(chip.clone())));
+                        }
+                    }
+                }
+            } else {
+                for &mood in MOOD_CHIPS {
+                    let active = v.active_mood.as_deref() == Some(mood);
+                    let _ = ytm_filter_chip(ui, mood, active);
                 }
             }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked() {
-                intents.push(UiIntent::RefreshHome);
-            }
-        });
-    });
-    ui.add_space(20.0);
-
-    if v.home_loading && v.home_shelves.is_empty() {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            render_skeleton_shelves(ui, 3);
-        });
-        return;
-    }
-
-    if let Some(err) = v.home_error {
-        Frame::new()
-            .fill(BG_SURFACE)
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Unable to connect to YouTube Music").strong());
-                ui.label(RichText::new(err).size(12.5).color(TEXT_SECONDARY));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ytm_white_pill_btn(ui, "Retry").clicked() {
-                        intents.push(UiIntent::RefreshHome);
-                    }
-                    if ytm_outline_pill_btn(ui, "Go offline").clicked() {
-                        intents.push(UiIntent::ToggleOfflineMode(true));
-                    }
-                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Refresh,
+                    15.0,
+                    32.0,
+                    TEXT_SECONDARY,
+                    Color32::WHITE,
+                    "Refresh",
+                )
+                .clicked()
+                {
+                    intents.push(UiIntent::RefreshHome);
+                }
             });
-        ui.add_space(12.0);
-    }
+        });
+        ui.add_space(20.0);
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if v.home_loading && v.home_shelves.is_empty() {
+            render_skeleton_shelves(ui, 3);
+            return;
+        }
+
+        if let Some(err) = v.home_error {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Unable to connect to YouTube Music").strong());
+                    ui.label(RichText::new(err).size(12.5).color(TEXT_SECONDARY));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ytm_white_pill_btn(ui, "Retry").clicked() {
+                            intents.push(UiIntent::RefreshHome);
+                        }
+                        if ytm_outline_pill_btn(ui, "Go offline").clicked() {
+                            intents.push(UiIntent::ToggleOfflineMode(true));
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
         render_shelves_list(ui, v.home_shelves, "home_shelf", accent, v.images, intents);
+        if v.home_loading_more {
+            render_skeleton_shelves(ui, 1);
+        }
     });
+
+    // Infinite scroll: load next Home continuation automatically when nearing the bottom!
+    if v.home_has_more && !v.home_loading && !v.home_loading_more {
+        let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+        if scroll_out.state.offset.y >= max_scroll - 320.0 {
+            intents.push(UiIntent::LoadMoreHome);
+        }
+    }
 }
 
 pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {

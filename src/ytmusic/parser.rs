@@ -1,6 +1,6 @@
 use crate::model::{
-    parse_duration_text, AccountInfo, PlaylistDetail, SearchResults, Shelf, ShelfItem,
-    ShelfItemKind, TimedLyricLine, Track, TrackLyrics,
+    parse_duration_text, AccountInfo, HomePage, MoodChip, PlaylistDetail, SearchResults, Shelf,
+    ShelfItem, ShelfItemKind, ShelfLayout, TimedLyricLine, Track, TrackLyrics,
 };
 use serde_json::Value;
 
@@ -68,39 +68,202 @@ fn normalize_thumb_url(url: &str) -> String {
     }
 }
 
-/// Parse Home / Explore browse response into displayable shelves.
-pub fn parse_home_shelves(root: &Value) -> Vec<Shelf> {
-    let mut shelves = Vec::new();
-    let sections = root
-        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
-        .and_then(|v| v.as_array());
+/// Extract the highest-resolution thumbnail URL without squaring wide header banners.
+fn extract_raw_best_thumbnail(val: &Value) -> Option<String> {
+    let arr = val
+        .pointer("/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| val.pointer("/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+        .or_else(|| val.pointer("/thumbnail/thumbnails"))
+        .or_else(|| val.get("thumbnails"))
+        .and_then(|v| v.as_array())?;
 
-    let Some(sections) = sections else {
-        return shelves;
-    };
+    arr.iter()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+            Some((url, w))
+        })
+        .max_by_key(|(_, w)| *w)
+        .map(|(u, _)| normalize_thumb_url(u))
+}
+
+/// Parse full Home / Mood browse response: mood filter chips, shelves (with straplines,
+/// avatars, More/Play-all buttons, and 4-row compact grid detection), backdrop banner,
+/// and continuation token for infinite scrolling!
+pub fn parse_home_page(root: &Value) -> HomePage {
+    let section_list = root.pointer(
+        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer",
+    );
+
+    let backdrop_url = root
+        .get("background")
+        .and_then(extract_raw_best_thumbnail);
+
+    let mut chips = Vec::new();
+    if let Some(chip_arr) = section_list
+        .and_then(|sl| sl.pointer("/header/chipCloudRenderer/chips"))
+        .and_then(|v| v.as_array())
+    {
+        for c in chip_arr {
+            let Some(cr) = c.get("chipCloudChipRenderer") else {
+                continue;
+            };
+            let label = cr.get("text").map(extract_runs_text).unwrap_or_default();
+            if label.is_empty() {
+                continue;
+            }
+            let is_selected = cr
+                .get("isSelected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let endpoint = cr.pointer("/navigationEndpoint/browseEndpoint");
+            let browse_id = endpoint
+                .and_then(|e| e.get("browseId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("FEmusic_home")
+                .to_string();
+            let params = endpoint
+                .and_then(|e| e.get("params"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !params.is_empty() {
+                chips.push(MoodChip {
+                    label,
+                    browse_id,
+                    params,
+                    is_selected,
+                });
+            }
+        }
+    }
+
+    let mut shelves = Vec::new();
+    let mut continuation = section_list.and_then(extract_section_continuation);
+
+    if let Some(sections) = section_list
+        .and_then(|sl| sl.get("contents"))
+        .and_then(|v| v.as_array())
+    {
+        shelves = parse_section_shelves(sections, &mut continuation);
+    }
+
+    HomePage {
+        chips,
+        shelves,
+        continuation,
+        backdrop_url,
+    }
+}
+
+/// Parse a subsequent `browse` continuation response for Home (loads shelves 4..N).
+pub fn parse_home_continuation(root: &Value) -> (Vec<Shelf>, Option<String>) {
+    let mut continuation = None;
+    let mut shelves = Vec::new();
+
+    if let Some(sl) = root.pointer("/continuationContents/sectionListContinuation") {
+        continuation = extract_section_continuation(sl);
+        if let Some(sections) = sl.get("contents").and_then(|v| v.as_array()) {
+            shelves = parse_section_shelves(sections, &mut continuation);
+        }
+    } else if let Some(actions) = root
+        .get("onResponseReceivedActions")
+        .and_then(|v| v.as_array())
+    {
+        for act in actions {
+            if let Some(items) = act
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(|v| v.as_array())
+            {
+                shelves.extend(parse_section_shelves(items, &mut continuation));
+            }
+        }
+    }
+
+    (shelves, continuation)
+}
+
+fn extract_section_continuation(sl: &Value) -> Option<String> {
+    sl.pointer("/continuations/0/nextContinuationData/continuation")
+        .or_else(|| sl.pointer("/continuations/0/reloadContinuationData/continuation"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn parse_section_shelves(sections: &[Value], continuation: &mut Option<String>) -> Vec<Shelf> {
+    let mut shelves = Vec::new();
 
     for sec in sections {
+        if continuation.is_none() {
+            if let Some(tok) = sec
+                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                *continuation = Some(tok.to_string());
+            }
+        }
+
         if let Some(carousel) = sec.get("musicCarouselShelfRenderer") {
-            let title = carousel
-                .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+            let hdr = carousel.pointer("/header/musicCarouselShelfBasicHeaderRenderer");
+            let title = hdr
+                .and_then(|h| h.get("title"))
                 .map(extract_runs_text)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Recommended".to_string());
+            let strapline = hdr
+                .and_then(|h| h.get("strapline"))
+                .map(extract_runs_text)
+                .filter(|s| !s.is_empty());
+            let header_thumbnail_url = hdr
+                .and_then(|h| h.get("thumbnail"))
+                .and_then(extract_best_thumbnail);
+
+            let more_btn = hdr.and_then(|h| h.pointer("/moreContentButton/buttonRenderer"));
+            let more_label = more_btn
+                .and_then(|b| b.get("text"))
+                .map(extract_runs_text)
+                .filter(|s| !s.is_empty());
+            let more_browse_id = more_btn
+                .and_then(|b| b.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let num_per_col = carousel
+                .get("numItemsPerColumn")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0) as usize;
 
             let mut items = Vec::new();
+            let mut two_row_count = 0usize;
+            let mut list_row_count = 0usize;
+
             if let Some(contents) = carousel.get("contents").and_then(|c| c.as_array()) {
                 for entry in contents {
                     if let Some(two_row) = entry.get("musicTwoRowItemRenderer") {
                         if let Some(item) = parse_two_row_item(two_row) {
+                            two_row_count += 1;
                             items.push(item);
                         }
                     } else if let Some(list_item) = entry.get("musicResponsiveListItemRenderer") {
                         if let Some(track) = parse_responsive_list_track(list_item, None, None) {
-                            let subtitle = track.artist_display();
+                            // Preserve full rich YouTube Music subtitle (artist • plays • album)
+                            let full_sub = list_item
+                                .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text")
+                                .map(extract_runs_text)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| track.artist_display());
                             let title = track.title.clone();
                             let thumb = track.thumbnail_url.clone();
+                            list_row_count += 1;
                             items.push(ShelfItem {
                                 title,
-                                subtitle,
+                                subtitle: full_sub,
                                 thumbnail_url: thumb,
                                 kind: ShelfItemKind::Track(track),
                             });
@@ -108,8 +271,27 @@ pub fn parse_home_shelves(root: &Value) -> Vec<Shelf> {
                     }
                 }
             }
+
             if !items.is_empty() {
-                shelves.push(Shelf { title, items });
+                let is_compact = list_row_count > two_row_count || num_per_col >= 2;
+                shelves.push(Shelf {
+                    title,
+                    strapline,
+                    header_thumbnail_url,
+                    more_label,
+                    more_browse_id,
+                    layout: if is_compact {
+                        ShelfLayout::CompactColumns
+                    } else {
+                        ShelfLayout::Carousel
+                    },
+                    rows_per_column: if is_compact {
+                        num_per_col.clamp(3, 4)
+                    } else {
+                        1
+                    },
+                    items,
+                });
             }
         } else if let Some(shelf) = sec.get("musicShelfRenderer") {
             let title = shelf
@@ -122,12 +304,16 @@ pub fn parse_home_shelves(root: &Value) -> Vec<Shelf> {
                 for entry in contents {
                     if let Some(list_item) = entry.get("musicResponsiveListItemRenderer") {
                         if let Some(track) = parse_responsive_list_track(list_item, None, None) {
-                            let subtitle = track.artist_display();
+                            let full_sub = list_item
+                                .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text")
+                                .map(extract_runs_text)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| track.artist_display());
                             let title = track.title.clone();
                             let thumb = track.thumbnail_url.clone();
                             items.push(ShelfItem {
                                 title,
-                                subtitle,
+                                subtitle: full_sub,
                                 thumbnail_url: thumb,
                                 kind: ShelfItemKind::Track(track),
                             });
@@ -136,13 +322,24 @@ pub fn parse_home_shelves(root: &Value) -> Vec<Shelf> {
                 }
             }
             if !items.is_empty() {
-                shelves.push(Shelf { title, items });
+                shelves.push(Shelf {
+                    title,
+                    strapline: None,
+                    header_thumbnail_url: None,
+                    more_label: Some("Play all".to_string()),
+                    more_browse_id: None,
+                    layout: ShelfLayout::CompactColumns,
+                    rows_per_column: 4,
+                    items,
+                });
             }
         }
     }
 
     shelves
 }
+
+
 
 /// Parse a `musicTwoRowItemRenderer` (used in carousels & library grid).
 pub fn parse_two_row_item(item: &Value) -> Option<ShelfItem> {

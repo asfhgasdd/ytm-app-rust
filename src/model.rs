@@ -95,10 +95,45 @@ pub enum ShelfItemKind {
     Artist { browse_id: String },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ShelfLayout {
+    #[default]
+    Carousel,
+    CompactColumns,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Shelf {
     pub title: String,
+    #[serde(default)]
+    pub strapline: Option<String>,
+    #[serde(default)]
+    pub header_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub more_label: Option<String>,
+    #[serde(default)]
+    pub more_browse_id: Option<String>,
+    #[serde(default)]
+    pub layout: ShelfLayout,
+    #[serde(default)]
+    pub rows_per_column: usize,
     pub items: Vec<ShelfItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MoodChip {
+    pub label: String,
+    pub browse_id: String,
+    pub params: String,
+    pub is_selected: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HomePage {
+    pub chips: Vec<MoodChip>,
+    pub shelves: Vec<Shelf>,
+    pub continuation: Option<String>,
+    pub backdrop_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

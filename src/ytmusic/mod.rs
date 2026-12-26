@@ -3,7 +3,7 @@ pub mod browser_login;
 pub mod parser;
 
 use crate::model::{
-    AccountInfo, AudioQuality, LibraryData, PlaylistDetail, ResolvedStream, SearchFilter,
+    AccountInfo, AudioQuality, HomePage, LibraryData, PlaylistDetail, ResolvedStream, SearchFilter,
     SearchResults, Shelf, Track, TrackLyrics,
 };
 use auth::{AuthSession, YTM_ORIGIN};
@@ -241,26 +241,66 @@ impl YtMusicClient {
             .map_err(|e| format!("Failed parsing YouTube Music response: {e}"))
     }
 
-    /// Load Home shelves (falls back to Explore if Home is sparse).
-    pub async fn get_home(&self) -> Result<Vec<Shelf>, String> {
-        let json = self
-            .post_web_remix("browse", json!({ "browseId": "FEmusic_home" }))
-            .await?;
-        let mut shelves = parser::parse_home_shelves(&json);
-        if shelves.len() < 2 {
+    /// Load full Home page (real mood filter chips, backdrop banner, shelves, and continuation token).
+    /// Pass `params = Some(chip.params)` to filter Home natively (e.g. Workout, Energize, Relax)
+    /// exactly like `music.youtube.com` instead of running a text search!
+    pub async fn get_home_page(&self, params: Option<&str>) -> Result<HomePage, String> {
+        let mut payload = json!({ "browseId": "FEmusic_home" });
+        if let Some(p) = params.filter(|p| !p.is_empty()) {
+            payload["params"] = Value::String(p.to_string());
+        }
+        let json = self.post_web_remix("browse", payload).await?;
+        let mut page = parser::parse_home_page(&json);
+        if page.shelves.is_empty() && params.is_none() {
             if let Ok(explore) = self.get_explore().await {
-                shelves.extend(explore);
+                page.shelves = explore;
             }
         }
-        Ok(shelves)
+        Ok(page)
     }
 
-    /// Load Explore / Charts shelves.
+    /// Fetch the next batch of Home shelves via YouTube Music's `sectionListRenderer` continuation token.
+    pub async fn get_home_continuation(
+        &self,
+        continuation: &str,
+    ) -> Result<(Vec<Shelf>, Option<String>), String> {
+        let json = self
+            .post_web_remix("browse", json!({ "continuation": continuation }))
+            .await?;
+        Ok(parser::parse_home_continuation(&json))
+    }
+
+    /// Load Home shelves including continuations (used by tests).
+    #[cfg(test)]
+    pub async fn get_home(&self) -> Result<Vec<Shelf>, String> {
+        let mut page = self.get_home_page(None).await?;
+        let mut cont = page.continuation.take();
+        for _ in 0..3 {
+            let Some(tok) = cont.take() else {
+                break;
+            };
+            if let Ok((more, next_tok)) = self.get_home_continuation(&tok).await {
+                page.shelves.extend(more);
+                cont = next_tok;
+            } else {
+                break;
+            }
+        }
+        Ok(page.shelves)
+    }
+
+    /// Load Explore / Charts shelves (including continuation pages).
     pub async fn get_explore(&self) -> Result<Vec<Shelf>, String> {
         let json = self
             .post_web_remix("browse", json!({ "browseId": "FEmusic_explore" }))
             .await?;
-        Ok(parser::parse_home_shelves(&json))
+        let mut page = parser::parse_home_page(&json);
+        if let Some(tok) = page.continuation.take() {
+            if let Ok((more, _)) = self.get_home_continuation(&tok).await {
+                page.shelves.extend(more);
+            }
+        }
+        Ok(page.shelves)
     }
 
     /// Search YouTube Music for songs, videos, albums, playlists.

@@ -4075,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "ytm-rust"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
