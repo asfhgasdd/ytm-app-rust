@@ -1,0 +1,3119 @@
+use crate::config::{
+    open_in_shell, AccentTheme, AppSettings, KeybindAction, PopupPosition,
+};
+use crate::hotkeys::HotkeyRegistrationReport;
+use crate::images::ImageCache;
+use crate::model::{
+    AudioQuality, LibraryData, PlaylistDetail, SearchFilter, SearchResults, Shelf, ShelfItem,
+    ShelfItemKind, Track,
+};
+use crate::offline::{format_bytes, OfflineManager};
+use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
+use crate::ui::theme::{
+    accent_color, badge_pill, draw_thumb, paint_blurred_cover_backdrop, render_track_row,
+    TrackRowAction, AMBER_WARN, BG_CHIP, BG_SURFACE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
+use egui::{pos2, Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Home,
+    Explore,
+    Library,
+    Downloads,
+    Search,
+    Playlist,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySubTab {
+    Playlists,
+    Liked,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSubTab {
+    Account,
+    PlaybackOffline,
+    PopupNotification,
+    Keybinds,
+    Appearance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistSort {
+    Default,
+    Title,
+    Artist,
+    Duration,
+}
+
+impl PlaylistSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistSort::Default => "Sort",
+            PlaylistSort::Title => "Sort: Title",
+            PlaylistSort::Artist => "Sort: Artist",
+            PlaylistSort::Duration => "Sort: Duration",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            PlaylistSort::Default => PlaylistSort::Title,
+            PlaylistSort::Title => PlaylistSort::Artist,
+            PlaylistSort::Artist => PlaylistSort::Duration,
+            PlaylistSort::Duration => PlaylistSort::Default,
+        }
+    }
+}
+
+pub enum UiIntent {
+    PlayTrack { track: Track, start_radio: bool },
+    PlayList { tracks: Vec<Track>, start_index: usize, shuffle: bool },
+    AddToQueue(Track),
+    DownloadTrack(Track),
+    DownloadMany(Vec<Track>),
+    DeleteOffline(String),
+    OpenBrowse { browse_id: String },
+    PlayBrowse { browse_id: String, shuffle: bool },
+    PlayNextMany(Vec<Track>),
+    AddManyToQueue(Vec<Track>),
+    StartPlaylistMix { browse_id: String, fallback_seed: Option<String> },
+    CopyText { text: String, toast: String },
+    SavePlaylistExternal(String),
+    EditPlaylist {
+        browse_id: String,
+        title: String,
+        description: String,
+        privacy: String,
+    },
+    DeletePlaylist { browse_id: String, title: String },
+    TogglePinPlaylist(String),
+    RefreshHome,
+    RefreshExplore,
+    RunSearch { query: String, filter: SearchFilter },
+    RefreshLibrary,
+    RescanDownloads,
+    ToggleOfflineMode(bool),
+    RemoveQueueAt(usize),
+    MoveQueue { from: usize, to: usize },
+    JumpQueue(usize),
+    ClearQueue,
+    StartGoogleSignIn,
+    CancelGoogleSignIn,
+    SignOut,
+    TestPopup,
+    StartRecordingKeybind(KeybindAction),
+    CancelRecordingKeybind,
+    ClearKeybind(KeybindAction),
+    ResetDefaultKeybinds,
+    SettingsChanged,
+    HotkeysChanged,
+    DiscordRpcChanged,
+    ApplyDownloadDir(String),
+    GoToTab(NavTab),
+    GoToSettingsSubTab(SettingsSubTab),
+}
+
+pub struct ViewCtx<'a> {
+    pub settings: &'a mut AppSettings,
+    pub offline: &'a OfflineManager,
+    pub images: &'a mut ImageCache,
+    pub current_track: Option<&'a Track>,
+    pub queue: &'a [Track],
+    pub queue_index: Option<usize>,
+    pub hotkey_report: &'a HotkeyRegistrationReport,
+    pub recording_keybind: Option<KeybindAction>,
+    pub discord_connected: bool,
+    pub session_expired: bool,
+    pub playlist_sort: &'a mut PlaylistSort,
+    pub playlist_menu_open: &'a mut bool,
+    pub playlist_find_open: &'a mut bool,
+    pub playlist_find_query: &'a mut String,
+    pub playlist_edit_open: &'a mut bool,
+    pub playlist_edit_tab: &'a mut u8,
+    pub playlist_edit_title: &'a mut String,
+    pub playlist_edit_desc: &'a mut String,
+    pub playlist_edit_privacy: &'a mut String,
+    pub playlist_edit_voting: &'a mut String,
+    pub playlist_privacy_menu_open: &'a mut bool,
+    pub playlist_voting_menu_open: &'a mut bool,
+    pub playlist_collab_enabled: &'a mut bool,
+    pub playlist_collab_allow_new: &'a mut bool,
+    pub playlist_share_open: &'a mut bool,
+    pub playlist_confirm_delete: &'a mut bool,
+    pub auth_busy: bool,
+    pub auth_status_msg: Option<&'a (bool, String)>,
+    pub download_dir_draft: &'a mut String,
+    pub download_filter: &'a mut String,
+    pub search_input: &'a mut String,
+    pub search_filter: &'a mut SearchFilter,
+    pub search_loading: bool,
+    pub search_results: Option<&'a SearchResults>,
+    pub home_loading: bool,
+    pub home_shelves: &'a [Shelf],
+    pub home_error: Option<&'a str>,
+    pub active_mood: &'a mut Option<String>,
+    pub explore_loading: bool,
+    pub explore_shelves: &'a [Shelf],
+    pub library_loading: bool,
+    pub library_data: &'a LibraryData,
+    pub library_subtab: &'a mut LibrarySubTab,
+    pub playlist_loading: bool,
+    pub playlist_detail: Option<&'a PlaylistDetail>,
+    pub settings_subtab: &'a mut SettingsSubTab,
+    pub backdrop_total_h: f32,
+}
+
+const MOOD_CHIPS: &[&str] = &["Relax", "Energize", "Workout", "Commute", "Focus", "Feel good"];
+
+/// Clean white YTM primary pill button ("Play", "Play all", "Sign in").
+pub fn ytm_white_pill_btn(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(13.5).strong().color(Color32::BLACK))
+            .fill(Color32::WHITE)
+            .corner_radius(CornerRadius::same(18))
+            .min_size(Vec2::new(88.0, 34.0)),
+    )
+}
+
+/// Clean translucent YTM outline pill button ("Shuffle", "Download").
+pub fn ytm_outline_pill_btn(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(13.5).strong().color(TEXT_PRIMARY))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(72, 72, 72)))
+            .corner_radius(CornerRadius::same(18))
+            .min_size(Vec2::new(88.0, 34.0)),
+    )
+}
+
+/// Frameless YouTube Music desktop square artwork item (no boxy gray card border).
+fn render_ytm_shelf_item(
+    ui: &mut Ui,
+    item: &ShelfItem,
+    accent: Color32,
+    images: &mut ImageCache,
+    intents: &mut Vec<UiIntent>,
+) {
+    let art_size = 168.0;
+    let is_artist = matches!(item.kind, ShelfItemKind::Artist { .. });
+    let rounding = if is_artist { (art_size * 0.5) as u8 } else { 12 };
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(art_size, art_size + 52.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            let tex = images.get_or_load(None, item.thumbnail_url.as_deref());
+            let art_resp = draw_thumb(
+                ui,
+                tex.as_ref(),
+                Vec2::splat(art_size),
+                rounding,
+                accent,
+                true,
+            );
+
+            ui.add_space(7.0);
+            let title_resp = ui.add(
+                egui::Label::new(
+                    RichText::new(&item.title)
+                        .size(14.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate()
+                .sense(Sense::click()),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&item.subtitle)
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .truncate(),
+            );
+
+            if art_resp.clicked() || title_resp.clicked() {
+                match &item.kind {
+                    ShelfItemKind::Track(track) => {
+                        intents.push(UiIntent::PlayTrack {
+                            track: track.clone(),
+                            start_radio: true,
+                        });
+                    }
+                    ShelfItemKind::Playlist { browse_id, .. }
+                    | ShelfItemKind::Album { browse_id }
+                    | ShelfItemKind::Artist { browse_id } => {
+                        intents.push(UiIntent::OpenBrowse {
+                            browse_id: browse_id.clone(),
+                        });
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Exact desktop `music.youtube.com` filter/mood chip (`8px` rounded rectangle).
+fn ytm_filter_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(13.0)
+                .color(if selected { Color32::BLACK } else { TEXT_PRIMARY }),
+        )
+        .fill(if selected {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(28, 28, 28)
+        })
+        .stroke(if selected {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 46, 46))
+        })
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+fn render_shelves_list(
+    ui: &mut Ui,
+    shelves: &[Shelf],
+    salt_prefix: &str,
+    accent: Color32,
+    images: &mut ImageCache,
+    intents: &mut Vec<UiIntent>,
+) {
+    for (s_idx, shelf) in shelves.iter().enumerate() {
+        let scroll_id = ui.make_persistent_id((salt_prefix, "hscroll", s_idx));
+        let offset_id = scroll_id.with("target_x");
+        let mut target_x: Option<f32> = ui.ctx().data(|d| d.get_temp(offset_id));
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&shelf.title)
+                    .size(24.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let step = (ui.available_width() * 0.65).clamp(340.0, 740.0);
+                let cur_x: f32 = ui
+                    .ctx()
+                    .data(|d| d.get_temp(scroll_id.with("cur_x")))
+                    .unwrap_or(0.0);
+                let max_x: f32 = ((shelf.items.len() as f32) * 184.0 - ui.available_width()).max(0.0);
+
+                // Circular `>` next arrow button (exact desktop music.youtube.com!)
+                let next_btn = egui::Button::new(
+                    RichText::new("›")
+                        .size(18.0)
+                        .color(if cur_x < max_x - 4.0 { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(Color32::from_rgb(22, 22, 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::splat(32.0));
+                if ui.add(next_btn).on_hover_text("Scroll right").clicked() {
+                    target_x = Some((cur_x + step).min(max_x));
+                }
+
+                // Circular `<` prev arrow button
+                let prev_btn = egui::Button::new(
+                    RichText::new("‹")
+                        .size(18.0)
+                        .color(if cur_x > 4.0 { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(Color32::from_rgb(22, 22, 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 52)))
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::splat(32.0));
+                if ui.add(prev_btn).on_hover_text("Scroll left").clicked() {
+                    target_x = Some((cur_x - step).max(0.0));
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let mut sa = ScrollArea::horizontal().id_salt((salt_prefix, s_idx));
+        if let Some(tx) = target_x.take() {
+            sa = sa.horizontal_scroll_offset(tx);
+            ui.ctx().data_mut(|d| d.remove::<f32>(offset_id));
+        }
+        let out = sa.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for item in &shelf.items {
+                    render_ytm_shelf_item(ui, item, accent, images, intents);
+                    ui.add_space(16.0);
+                }
+            });
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(scroll_id.with("cur_x"), out.state.offset.x));
+        ui.add_space(28.0);
+    }
+}
+
+pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+
+    if v.settings.offline_mode {
+        Frame::new()
+            .fill(BG_SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("You're offline").size(18.0).strong().color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new("Play your downloaded songs below or reconnect anytime.")
+                                .size(13.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ytm_white_pill_btn(ui, "Go online").clicked() {
+                            intents.push(UiIntent::ToggleOfflineMode(false));
+                        }
+                    });
+                });
+            });
+        ui.add_space(18.0);
+
+        let tracks = v.offline.list_tracks();
+        if !tracks.is_empty() {
+            ui.label(RichText::new("Downloaded songs").size(22.0).strong());
+            ui.add_space(8.0);
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (i, track) in tracks.iter().enumerate() {
+                    let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                    if let Some(act) = render_track_row(
+                        ui,
+                        Some(i),
+                        track,
+                        is_cur,
+                        true,
+                        None,
+                        v.settings.compact_mode,
+                        true,
+                        false,
+                        accent,
+                        v.images,
+                    ) {
+                        match act {
+                            TrackRowAction::Play => intents.push(UiIntent::PlayList {
+                                tracks: tracks.clone(),
+                                start_index: i,
+                                shuffle: false,
+                            }),
+                            TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+        return;
+    }
+
+    // Authentic desktop YTM mood filter chips row at top of Home (`8px` rounded rectangles)
+    ui.horizontal_wrapped(|ui| {
+        for &mood in MOOD_CHIPS {
+            let active = v.active_mood.as_deref() == Some(mood);
+            if ytm_filter_chip(ui, mood, active).clicked() {
+                if active {
+                    *v.active_mood = None;
+                } else {
+                    *v.active_mood = Some(mood.to_string());
+                    *v.search_input = format!("{mood} music");
+                    intents.push(UiIntent::RunSearch {
+                        query: format!("{mood} music"),
+                        filter: SearchFilter::All,
+                    });
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked() {
+                intents.push(UiIntent::RefreshHome);
+            }
+        });
+    });
+    ui.add_space(20.0);
+
+    if v.home_loading && v.home_shelves.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
+        });
+        return;
+    }
+
+    if let Some(err) = v.home_error {
+        Frame::new()
+            .fill(BG_SURFACE)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Unable to connect to YouTube Music").strong());
+                ui.label(RichText::new(err).size(12.5).color(TEXT_SECONDARY));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ytm_white_pill_btn(ui, "Retry").clicked() {
+                        intents.push(UiIntent::RefreshHome);
+                    }
+                    if ytm_outline_pill_btn(ui, "Go offline").clicked() {
+                        intents.push(UiIntent::ToggleOfflineMode(true));
+                    }
+                });
+            });
+        ui.add_space(12.0);
+    }
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        render_shelves_list(ui, v.home_shelves, "home_shelf", accent, v.images, intents);
+    });
+}
+
+pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+
+    if v.settings.offline_mode {
+        ui.label(RichText::new("Explore is unavailable while offline.").color(TEXT_SECONDARY));
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Explore").size(26.0).strong().color(TEXT_PRIMARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked() {
+                intents.push(UiIntent::RefreshExplore);
+            }
+        });
+    });
+    ui.add_space(16.0);
+
+    if v.explore_loading && v.explore_shelves.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
+        });
+        return;
+    }
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        render_shelves_list(ui, v.explore_shelves, "explore_shelf", accent, v.images, intents);
+    });
+}
+
+pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+
+    if v.settings.offline_mode {
+        ui.label(RichText::new("Search is unavailable while offline.").color(TEXT_SECONDARY));
+        ui.add_space(8.0);
+        if ytm_white_pill_btn(ui, "Downloads").clicked() {
+            intents.push(UiIntent::GoToTab(NavTab::Downloads));
+        }
+        return;
+    }
+
+    // Category filter chips (exact desktop YTM `8px` rounded chips)
+    ui.horizontal(|ui| {
+        for filter in [
+            SearchFilter::All,
+            SearchFilter::Songs,
+            SearchFilter::Videos,
+            SearchFilter::Albums,
+            SearchFilter::Playlists,
+        ] {
+            let selected = *v.search_filter == filter;
+            if ytm_filter_chip(ui, filter.label(), selected).clicked() {
+                *v.search_filter = filter;
+                if !v.search_input.trim().is_empty() {
+                    intents.push(UiIntent::RunSearch {
+                        query: v.search_input.trim().to_string(),
+                        filter,
+                    });
+                }
+            }
+        }
+    });
+    ui.add_space(16.0);
+
+    if v.search_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Searching...").color(TEXT_SECONDARY));
+        });
+        return;
+    }
+
+    let Some(results) = v.search_results else {
+        if !v.settings.recent_searches.is_empty() {
+            ui.label(RichText::new("Recent searches").size(16.0).strong().color(TEXT_SECONDARY));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for q in v.settings.recent_searches.clone() {
+                    let btn = egui::Button::new(RichText::new(&q).size(13.0).color(TEXT_PRIMARY))
+                        .fill(BG_CHIP)
+                        .corner_radius(CornerRadius::same(16));
+                    if ui.add(btn).clicked() {
+                        *v.search_input = q.clone();
+                        intents.push(UiIntent::RunSearch {
+                            query: q,
+                            filter: *v.search_filter,
+                        });
+                    }
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("Use the search bar above to find songs, artists, albums, or playlists.")
+                    .color(TEXT_MUTED),
+            );
+        }
+        return;
+    };
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // Exact YouTube Music desktop "Top result" featured card (like CROMATICO EP card!)
+        if let Some(ref top) = results.top_result {
+            ui.label(RichText::new("Top result").size(20.0).strong());
+            ui.add_space(10.0);
+            let card_inner_w = (ui.available_width().min(760.0) - 32.0).max(240.0);
+            let card_resp = Frame::new()
+                .fill(Color32::from_rgb(26, 26, 26))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 42, 42)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(card_inner_w, 88.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let tex = v.images.get_or_load(None, top.thumbnail_url.as_deref());
+                            let art_resp = draw_thumb(ui, tex.as_ref(), Vec2::splat(88.0), 8, accent, true);
+                            ui.add_space(16.0);
+
+                            let info_w = (card_inner_w - 88.0 - 16.0 - 200.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(info_w, 88.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.add_space(18.0);
+                                    let title_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&top.title)
+                                                .size(20.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&top.subtitle)
+                                                .size(13.5)
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if title_resp.clicked() || art_resp.clicked() {
+                                        match &top.kind {
+                                            ShelfItemKind::Track(t) => intents.push(UiIntent::PlayTrack {
+                                                track: t.clone(),
+                                                start_radio: true,
+                                            }),
+                                            ShelfItemKind::Album { browse_id }
+                                            | ShelfItemKind::Playlist { browse_id, .. }
+                                            | ShelfItemKind::Artist { browse_id } => {
+                                                intents.push(UiIntent::OpenBrowse {
+                                                    browse_id: browse_id.clone(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                match &top.kind {
+                                    ShelfItemKind::Track(t) => {
+                                        if ytm_outline_pill_btn(ui, "Queue").clicked() {
+                                            intents.push(UiIntent::AddToQueue(t.clone()));
+                                        }
+                                        if ytm_white_pill_btn(ui, "▶  Play").clicked() {
+                                            intents.push(UiIntent::PlayTrack {
+                                                track: t.clone(),
+                                                start_radio: true,
+                                            });
+                                        }
+                                    }
+                                    ShelfItemKind::Album { browse_id }
+                                    | ShelfItemKind::Playlist { browse_id, .. } => {
+                                        if ytm_outline_pill_btn(ui, "Shuffle").clicked() {
+                                            intents.push(UiIntent::PlayBrowse {
+                                                browse_id: browse_id.clone(),
+                                                shuffle: true,
+                                            });
+                                        }
+                                        if ytm_white_pill_btn(ui, "▶  Play").clicked() {
+                                            intents.push(UiIntent::PlayBrowse {
+                                                browse_id: browse_id.clone(),
+                                                shuffle: false,
+                                            });
+                                        }
+                                    }
+                                    ShelfItemKind::Artist { browse_id } => {
+                                        if ytm_white_pill_btn(ui, "Open").clicked() {
+                                            intents.push(UiIntent::OpenBrowse {
+                                                browse_id: browse_id.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        },
+                    );
+                });
+            let _ = card_resp;
+            ui.add_space(22.0);
+        }
+
+        if !results.tracks.is_empty() {
+            ui.label(RichText::new("Songs").size(20.0).strong());
+            ui.add_space(8.0);
+            for track in &results.tracks {
+                let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                let is_dl = v.offline.is_downloaded(&track.video_id);
+                let dl_st = v.offline.download_status(&track.video_id);
+                if let Some(act) = render_track_row(
+                    ui,
+                    None,
+                    track,
+                    is_cur,
+                    is_dl,
+                    dl_st.as_ref(),
+                    v.settings.compact_mode,
+                    v.settings.offline_mode,
+                    false,
+                    accent,
+                    v.images,
+                ) {
+                    match act {
+                        TrackRowAction::Play => intents.push(UiIntent::PlayTrack {
+                            track: track.clone(),
+                            start_radio: true,
+                        }),
+                        TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                        TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                        TrackRowAction::DeleteOffline => {}
+                    }
+                }
+            }
+            ui.add_space(22.0);
+        }
+
+        if !results.albums.is_empty() {
+            ui.label(RichText::new("Albums").size(20.0).strong());
+            ui.add_space(10.0);
+            ScrollArea::horizontal().id_salt("search_albums").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for item in &results.albums {
+                        render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                        ui.add_space(16.0);
+                    }
+                });
+            });
+            ui.add_space(22.0);
+        }
+
+        if !results.playlists.is_empty() {
+            ui.label(RichText::new("Community playlists").size(20.0).strong());
+            ui.add_space(10.0);
+            ScrollArea::horizontal().id_salt("search_playlists").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for item in &results.playlists {
+                        render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                        ui.add_space(16.0);
+                    }
+                });
+            });
+        }
+
+        if results.top_result.is_none()
+            && results.tracks.is_empty()
+            && results.albums.is_empty()
+            && results.playlists.is_empty()
+        {
+            ui.label(
+                RichText::new(format!("No results found for \"{}\"", results.query))
+                    .color(TEXT_SECONDARY),
+            );
+        }
+    });
+}
+
+pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+
+    if v.settings.account_info.is_none() || v.session_expired {
+        ui.add_space(44.0);
+        ui.vertical_centered(|ui| {
+            let heading = if v.session_expired {
+                "Your YouTube Music session expired"
+            } else {
+                "Enjoy your favorite music"
+            };
+            let sub = if v.session_expired {
+                "Sign in again to restore your playlists, Liked Music, and listening history."
+            } else {
+                "Sign in to access your Liked Music, playlists, and listening history."
+            };
+            ui.label(RichText::new(heading).size(24.0).strong().color(TEXT_PRIMARY));
+            ui.add_space(6.0);
+            ui.label(RichText::new(sub).size(14.0).color(TEXT_SECONDARY));
+            ui.add_space(18.0);
+            if v.auth_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Waiting for Google sign-in...").color(TEXT_SECONDARY));
+                    if ytm_outline_pill_btn(ui, "Cancel").clicked() {
+                        intents.push(UiIntent::CancelGoogleSignIn);
+                    }
+                });
+            } else if ytm_white_pill_btn(ui, "Sign in").clicked() {
+                intents.push(UiIntent::StartGoogleSignIn);
+            }
+        });
+        return;
+    }
+
+    // YTM Library filter chips (`8px` rounded rectangles)
+    ui.horizontal(|ui| {
+        for (sub, label) in [
+            (LibrarySubTab::Playlists, "Playlists"),
+            (LibrarySubTab::Liked, "Songs"),
+            (LibrarySubTab::History, "History"),
+        ] {
+            let sel = *v.library_subtab == sub;
+            if ytm_filter_chip(ui, label, sel).clicked() {
+                *v.library_subtab = sub;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !v.settings.offline_mode
+                && icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Refresh").clicked()
+            {
+                intents.push(UiIntent::RefreshLibrary);
+            }
+        });
+    });
+    ui.add_space(18.0);
+
+    if v.library_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Loading library...").color(TEXT_SECONDARY));
+        });
+        return;
+    }
+
+    match *v.library_subtab {
+        LibrarySubTab::Playlists => {
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 18.0);
+                    for item in &v.library_data.playlists {
+                        render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                    }
+                });
+            });
+        }
+        LibrarySubTab::Liked => {
+            if !v.library_data.liked_tracks.is_empty() {
+                ui.horizontal(|ui| {
+                    if ytm_white_pill_btn(ui, "Play all").clicked() {
+                        intents.push(UiIntent::PlayList {
+                            tracks: v.library_data.liked_tracks.clone(),
+                            start_index: 0,
+                            shuffle: false,
+                        });
+                    }
+                    if ytm_outline_pill_btn(ui, "Shuffle").clicked() {
+                        intents.push(UiIntent::PlayList {
+                            tracks: v.library_data.liked_tracks.clone(),
+                            start_index: 0,
+                            shuffle: true,
+                        });
+                    }
+                    if !v.settings.offline_mode && ytm_outline_pill_btn(ui, "Download all").clicked() {
+                        intents.push(UiIntent::DownloadMany(v.library_data.liked_tracks.clone()));
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
+            ScrollArea::vertical()
+                .id_salt("liked_rows_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, v.library_data.liked_tracks.len(), |ui, row_range| {
+                    for i in row_range {
+                        let track = &v.library_data.liked_tracks[i];
+                        let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                        let is_dl = v.offline.is_downloaded(&track.video_id);
+                        let dl_st = v.offline.download_status(&track.video_id);
+                        if let Some(act) = render_track_row(
+                            ui,
+                            Some(i),
+                            track,
+                            is_cur,
+                            is_dl,
+                            dl_st.as_ref(),
+                            v.settings.compact_mode,
+                            v.settings.offline_mode,
+                            false,
+                            accent,
+                            v.images,
+                        ) {
+                            match act {
+                                TrackRowAction::Play => intents.push(UiIntent::PlayList {
+                                    tracks: v.library_data.liked_tracks.clone(),
+                                    start_index: i,
+                                    shuffle: false,
+                                }),
+                                TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                                TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::DeleteOffline => {}
+                            }
+                        }
+                    }
+                });
+        }
+        LibrarySubTab::History => {
+            let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
+            ScrollArea::vertical()
+                .id_salt("history_rows_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, v.library_data.history_tracks.len(), |ui, row_range| {
+                    for i in row_range {
+                        let track = &v.library_data.history_tracks[i];
+                        let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                        let is_dl = v.offline.is_downloaded(&track.video_id);
+                        let dl_st = v.offline.download_status(&track.video_id);
+                        if let Some(act) = render_track_row(
+                            ui,
+                            Some(i),
+                            track,
+                            is_cur,
+                            is_dl,
+                            dl_st.as_ref(),
+                            v.settings.compact_mode,
+                            v.settings.offline_mode,
+                            false,
+                            accent,
+                            v.images,
+                        ) {
+                            match act {
+                                TrackRowAction::Play => intents.push(UiIntent::PlayTrack {
+                                    track: track.clone(),
+                                    start_radio: true,
+                                }),
+                                TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                                TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::DeleteOffline => {}
+                            }
+                        }
+                    }
+                });
+        }
+    }
+}
+
+pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+    let all_tracks = v.offline.list_tracks();
+    let total_bytes = v.offline.total_storage_bytes();
+    let active_dls = v.offline.active_download_count();
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Downloads").size(26.0).strong().color(TEXT_PRIMARY));
+            let mut sub = format!("{} songs  •  {}", all_tracks.len(), format_bytes(total_bytes));
+            if active_dls > 0 {
+                sub.push_str(&format!("  •  {active_dls} downloading"));
+            }
+            ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, Icon::Folder, 16.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Open downloads folder").clicked() {
+                open_in_shell(&v.offline.download_dir().to_string_lossy());
+            }
+            if icon_button(ui, Icon::Refresh, 15.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Rescan folder").clicked() {
+                intents.push(UiIntent::RescanDownloads);
+            }
+            let mut off = v.settings.offline_mode;
+            if ui.checkbox(&mut off, "Offline mode").changed() {
+                intents.push(UiIntent::ToggleOfflineMode(off));
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if !all_tracks.is_empty() {
+            if ytm_white_pill_btn(ui, "Play all").clicked() {
+                intents.push(UiIntent::PlayList {
+                    tracks: all_tracks.clone(),
+                    start_index: 0,
+                    shuffle: false,
+                });
+            }
+            if ytm_outline_pill_btn(ui, "Shuffle").clicked() {
+                intents.push(UiIntent::PlayList {
+                    tracks: all_tracks.clone(),
+                    start_index: 0,
+                    shuffle: true,
+                });
+            }
+            ui.add_space(10.0);
+        }
+        ui.add_sized(
+            [240.0, 32.0],
+            egui::TextEdit::singleline(v.download_filter)
+                .hint_text("Filter downloads..."),
+        );
+    });
+
+    ui.add_space(14.0);
+
+    let q = v.download_filter.trim().to_ascii_lowercase();
+    let filtered: Vec<Track> = all_tracks
+        .into_iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.title.to_ascii_lowercase().contains(&q)
+                || t.artist_display().to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No downloaded songs").size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Download songs from Search, Playlists, or Library to listen offline.")
+                    .size(13.5)
+                    .color(TEXT_SECONDARY),
+            );
+        });
+        return;
+    }
+
+    let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
+    ScrollArea::vertical()
+        .id_salt("downloads_rows_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+            for i in row_range {
+                let track = &filtered[i];
+                let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                if let Some(act) = render_track_row(
+                    ui,
+                    Some(i),
+                    track,
+                    is_cur,
+                    true,
+                    None,
+                    v.settings.compact_mode,
+                    v.settings.offline_mode,
+                    true,
+                    accent,
+                    v.images,
+                ) {
+                    match act {
+                        TrackRowAction::Play => intents.push(UiIntent::PlayList {
+                            tracks: filtered.clone(),
+                            start_index: i,
+                            shuffle: false,
+                        }),
+                        TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                        TrackRowAction::DeleteOffline => intents.push(UiIntent::DeleteOffline(track.video_id.clone())),
+                        TrackRowAction::Download => {}
+                    }
+                }
+            }
+        });
+}
+
+pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+    if v.playlist_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
+        });
+        return;
+    }
+
+    let Some(detail) = v.playlist_detail else {
+        return;
+    };
+
+    // Paint the actual blurred playlist/album cover art across the hero background (exact YTM web!)
+    let full_rect = ui.max_rect();
+    if let Some(bd) = v
+        .images
+        .get_blurred_backdrop(None, detail.thumbnail_url.as_deref())
+    {
+        // Exact continuous total backdrop height (64px top bar + rest of viewport hero) for 0px UV seam!
+        let total_h = v.backdrop_total_h;
+        let bd_rect = egui::Rect::from_min_size(
+            egui::pos2(full_rect.left() - 32.0, full_rect.top() - 20.0),
+            Vec2::new(full_rect.width() + 64.0, (total_h - 64.0).max(200.0)),
+        );
+        paint_blurred_cover_backdrop(ui.painter(), bd_rect, &bd, 64.0 / total_h, 1.0);
+    }
+
+    // Compute total runtime ("8 tracks • 26 minutes") just like YTM desktop
+    let total_secs: u64 = detail
+        .tracks
+        .iter()
+        .filter_map(|t| t.duration_secs)
+        .sum();
+    let total_mins = total_secs / 60;
+    let stats_line = if total_mins >= 60 {
+        format!(
+            "{} tracks  •  {} hr {} min",
+            detail.tracks.len(),
+            total_mins / 60,
+            total_mins % 60
+        )
+    } else if total_mins > 0 {
+        format!("{} tracks  •  {} minutes", detail.tracks.len(), total_mins)
+    } else {
+        format!("{} tracks", detail.tracks.len())
+    };
+
+    let avail_w = ui.available_width();
+    let left_col_w = (avail_w * 0.33).clamp(280.0, 380.0);
+
+    // Exact YouTube Music desktop two-column Playlist/Album layout:
+    // Left column: centered cover art + title + creator + metadata + circular Shuffle / Big White Play / Download
+    // Right column: scrollable frameless tracklist (no row numbers, clean duration & hover actions)
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_col_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space(28.0);
+                let art_sz = (left_col_w - 64.0).clamp(210.0, 268.0);
+                let tex = v
+                    .images
+                    .get_or_load_hi_res(None, detail.thumbnail_url.as_deref());
+                draw_thumb(ui, tex.as_ref(), Vec2::splat(art_sz), 14, accent, false);
+
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new(&detail.title)
+                        .size(26.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+
+                if let Some(ref acct) = v.settings.account_info {
+                    if detail.subtitle.to_ascii_lowercase().contains("playlist") {
+                        ui.add_space(8.0);
+                        let est_w = 20.0 + 8.0 + (acct.name.chars().count() as f32 * 7.2);
+                        ui.horizontal(|ui| {
+                            ui.add_space(((left_col_w - est_w) * 0.5).max(0.0));
+                            let av = v.images.get_or_load(None, acct.avatar_url.as_deref());
+                            draw_thumb(ui, av.as_ref(), Vec2::splat(20.0), 10, accent, false);
+                            ui.label(RichText::new(&acct.name).size(13.5).color(TEXT_PRIMARY));
+                        });
+                    }
+                }
+
+                if !detail.subtitle.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&detail.subtitle).size(13.0).color(TEXT_SECONDARY));
+                }
+                ui.add_space(2.0);
+                ui.label(RichText::new(&stats_line).size(13.0).color(TEXT_SECONDARY));
+
+                ui.add_space(22.0);
+
+                // Symmetrical 5-button YTM playlist action bar:
+                // [Edit 44px]  [Shuffle 44px]  [BIG WHITE PLAY 60px]  [Share 44px]  [More ⋮ 44px]
+                // All 5 circles share the exact same vertical midline and symmetric horizontal spacing!
+                let mut more_btn_rect: Option<egui::Rect> = None;
+                let total_btn_w = 44.0 + 12.0 + 44.0 + 14.0 + 60.0 + 14.0 + 44.0 + 12.0 + 44.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_col_w.max(total_btn_w), 60.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let side_pad = ((left_col_w - total_btn_w) * 0.5).max(0.0);
+                        ui.add_space(side_pad);
+
+                        // 1. Edit playlist (pencil) -> opens authentic desktop YTM Edit dialog
+                        if ytm_circle_action_btn(ui, Icon::Edit, 17.0, 44.0, false, "Edit playlist").clicked() {
+                            *v.playlist_menu_open = false;
+                            *v.playlist_share_open = false;
+                            *v.playlist_edit_tab = 0;
+                            *v.playlist_edit_title = detail.title.clone();
+                            *v.playlist_edit_desc = detail.description.clone().unwrap_or_default();
+                            let sub_l = detail.subtitle.to_ascii_lowercase();
+                            *v.playlist_edit_privacy = if sub_l.contains("private") {
+                                "Private".to_string()
+                            } else if sub_l.contains("public") {
+                                "Public".to_string()
+                            } else {
+                                "Unlisted".to_string()
+                            };
+                            *v.playlist_privacy_menu_open = false;
+                            *v.playlist_voting_menu_open = false;
+                            *v.playlist_edit_open = true;
+                        }
+                        ui.add_space(12.0);
+
+                        // 2. Shuffle
+                        if ytm_circle_action_btn(ui, Icon::Shuffle, 17.0, 44.0, false, "Shuffle").clicked() {
+                            *v.playlist_menu_open = false;
+                            if !detail.tracks.is_empty() {
+                                intents.push(UiIntent::PlayList {
+                                    tracks: detail.tracks.clone(),
+                                    start_index: 0,
+                                    shuffle: true,
+                                });
+                            }
+                        }
+                        ui.add_space(14.0);
+
+                        // 3. Centerpiece Big White Circular Play button (60px)
+                        if ytm_circle_action_btn(ui, Icon::Play, 24.0, 60.0, true, "Play").clicked() {
+                            *v.playlist_menu_open = false;
+                            if !detail.tracks.is_empty() {
+                                intents.push(UiIntent::PlayList {
+                                    tracks: detail.tracks.clone(),
+                                    start_index: 0,
+                                    shuffle: false,
+                                });
+                            }
+                        }
+                        ui.add_space(14.0);
+
+                        // 4. Share -> opens authentic desktop YTM Share dialog!
+                        if ytm_circle_action_btn(ui, Icon::Share, 17.0, 44.0, false, "Share").clicked() {
+                            *v.playlist_menu_open = false;
+                            *v.playlist_edit_open = false;
+                            *v.playlist_share_open = true;
+                        }
+                        ui.add_space(12.0);
+
+                        // 5. More options (⋮) -> opens the exact 9-item YTM popup menu UPWARD above `⋮`!
+                        let more_resp =
+                            ytm_circle_action_btn(ui, Icon::MoreVert, 17.0, 44.0, false, "More options");
+                        more_btn_rect = Some(more_resp.rect);
+                        if more_resp.clicked() {
+                            *v.playlist_menu_open = !*v.playlist_menu_open;
+                        }
+                    },
+                );
+
+                let playlist_share_url = playlist_url_for_browse_id(&detail.browse_id);
+
+                // Floating 9-item YouTube Music playlist `⋮` popup menu — opens UPWARD above `⋮`!
+                if *v.playlist_menu_open {
+                    if let Some(anchor) = more_btn_rect {
+                        let ctx = ui.ctx().clone();
+                        let menu_w = 236.0_f32;
+                        let menu_h_est = 426.0_f32;
+                        let screen_r = ctx.screen_rect();
+                        // Align left edge to `⋮` button and open UPWARD cleanly above the 5-button row!
+                        let menu_x = anchor
+                            .left()
+                            .clamp(12.0, (screen_r.right() - menu_w - 12.0).max(12.0));
+                        let menu_y = (anchor.top() - menu_h_est - 6.0).max(68.0);
+                        let is_pinned = v
+                            .settings
+                            .pinned_playlists
+                            .iter()
+                            .any(|id| id == &detail.browse_id);
+
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *v.playlist_menu_open = false;
+                        } else {
+                            let area_resp = egui::Area::new(egui::Id::new("ytm_playlist_more_menu"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(pos2(menu_x, menu_y))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(33, 33, 33))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(6, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(menu_w - 12.0);
+
+                                            if ytm_menu_row(ui, Icon::Search, "Find in playlist").clicked() {
+                                                *v.playlist_find_open = true;
+                                                *v.playlist_menu_open = false;
+                                            }
+                                            if ytm_menu_row(ui, Icon::Radio, "Start mix").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::StartPlaylistMix {
+                                                    browse_id: detail.browse_id.clone(),
+                                                    fallback_seed: detail
+                                                        .tracks
+                                                        .first()
+                                                        .map(|t| t.video_id.clone()),
+                                                });
+                                            }
+                                            if ytm_menu_row(ui, Icon::PlayNext, "Play next").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::PlayNextMany(detail.tracks.clone()));
+                                            }
+                                            if ytm_menu_row(ui, Icon::QueueAdd, "Add to queue").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::AddManyToQueue(detail.tracks.clone()));
+                                            }
+                                            if ytm_menu_row(ui, Icon::Downloads, "Download").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::DownloadMany(detail.tracks.clone()));
+                                            }
+                                            if ytm_menu_row(ui, Icon::PlaylistAdd, "Save to playlist").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::SavePlaylistExternal(detail.browse_id.clone()));
+                                            }
+                                            if ytm_menu_row(ui, Icon::Share, "Share").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                *v.playlist_share_open = true;
+                                            }
+                                            if ytm_menu_row(ui, Icon::Trash, "Delete playlist").clicked() {
+                                                *v.playlist_menu_open = false;
+                                                *v.playlist_confirm_delete = true;
+                                            }
+                                            let pin_label = if is_pinned {
+                                                "Unpin from Listen again"
+                                            } else {
+                                                "Pin to Listen again"
+                                            };
+                                            if ytm_menu_row(ui, Icon::Pin, pin_label).clicked() {
+                                                *v.playlist_menu_open = false;
+                                                intents.push(UiIntent::TogglePinPlaylist(detail.browse_id.clone()));
+                                            }
+                                        });
+                                });
+
+                            if ctx.input(|i| i.pointer.any_pressed()) {
+                                if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    if !anchor.contains(pt) && !area_resp.response.rect.contains(pt) {
+                                        *v.playlist_menu_open = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Exact desktop `music.youtube.com` Edit Playlist Modal (GENERAL / COLLABORATE tabs,
+                // blue-underlined Title, Description, Privacy dropdown, Voting dropdown, Cancel / Save!)
+                if *v.playlist_edit_open {
+                    let ctx = ui.ctx().clone();
+                    let screen = ctx.screen_rect();
+                    let scrim = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("ytm_modal_scrim"),
+                    ));
+                    scrim.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 155));
+
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        if *v.playlist_privacy_menu_open || *v.playlist_voting_menu_open {
+                            *v.playlist_privacy_menu_open = false;
+                            *v.playlist_voting_menu_open = false;
+                        } else {
+                            *v.playlist_edit_open = false;
+                        }
+                    }
+
+                    let modal_w = 540.0_f32.min(screen.width() - 40.0);
+                    let mut priv_anchor: Option<egui::Rect> = None;
+                    let mut vote_anchor: Option<egui::Rect> = None;
+                    let area_resp = egui::Area::new(egui::Id::new("ytm_edit_playlist_modal"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(&ctx, |ui| {
+                            Frame::new()
+                                .fill(Color32::from_rgb(33, 33, 33))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(24, 22))
+                                .show(ui, |ui| {
+                                    ui.set_width(modal_w - 48.0);
+
+                                    // Playlist title header (matches real YTM showing "Cool" at top-left!)
+                                    ui.label(
+                                        RichText::new(&detail.title)
+                                            .size(22.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(18.0);
+
+                                    // Tabs: GENERAL | COLLABORATE with crisp 2px white active underline
+                                    ui.horizontal(|ui| {
+                                        for (tab_idx, label, tab_w) in [
+                                            (0u8, "GENERAL", 76.0_f32),
+                                            (1u8, "COLLABORATE", 112.0_f32),
+                                        ] {
+                                            let active = *v.playlist_edit_tab == tab_idx;
+                                            let (rect, r) = ui.allocate_exact_size(
+                                                Vec2::new(tab_w, 30.0),
+                                                Sense::click(),
+                                            );
+                                            ui.painter().text(
+                                                pos2(rect.center().x, rect.center().y - 2.0),
+                                                egui::Align2::CENTER_CENTER,
+                                                label,
+                                                egui::FontId::proportional(13.0),
+                                                if active { Color32::WHITE } else { TEXT_SECONDARY },
+                                            );
+                                            if active {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        pos2(rect.left(), rect.bottom()),
+                                                        pos2(rect.right(), rect.bottom()),
+                                                    ],
+                                                    Stroke::new(2.0_f32, Color32::WHITE),
+                                                );
+                                            }
+                                            if r.clicked() {
+                                                *v.playlist_edit_tab = tab_idx;
+                                                *v.playlist_privacy_menu_open = false;
+                                                *v.playlist_voting_menu_open = false;
+                                            }
+                                            ui.add_space(10.0);
+                                        }
+                                    });
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(ui.min_rect().left(), ui.cursor().top()),
+                                            pos2(ui.min_rect().left() + modal_w - 48.0, ui.cursor().top()),
+                                        ],
+                                        Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)),
+                                    );
+                                    ui.add_space(20.0);
+
+                                    let field_w = modal_w - 48.0;
+                                    if *v.playlist_edit_tab == 0 {
+                                        // Title (Material underline input — #3EA6FF blue when focused!)
+                                        ui.label(RichText::new("Title").size(12.0).color(TEXT_SECONDARY));
+                                        ui.add_space(2.0);
+                                        let t_resp = ui.add_sized(
+                                            [field_w, 26.0],
+                                            egui::TextEdit::singleline(v.playlist_edit_title)
+                                                .frame(false)
+                                                .text_color(TEXT_PRIMARY),
+                                        );
+                                        let t_line_col = if t_resp.has_focus() {
+                                            Color32::from_rgb(62, 166, 255)
+                                        } else {
+                                            Color32::from_rgb(90, 90, 90)
+                                        };
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(t_resp.rect.left(), t_resp.rect.bottom() + 2.0),
+                                                pos2(t_resp.rect.right(), t_resp.rect.bottom() + 2.0),
+                                            ],
+                                            Stroke::new(if t_resp.has_focus() { 1.8_f32 } else { 1.0_f32 }, t_line_col),
+                                        );
+                                        ui.add_space(22.0);
+
+                                        // Description (Material underline input)
+                                        ui.label(RichText::new("Description").size(12.0).color(TEXT_SECONDARY));
+                                        ui.add_space(2.0);
+                                        let d_resp = ui.add_sized(
+                                            [field_w, 26.0],
+                                            egui::TextEdit::singleline(v.playlist_edit_desc)
+                                                .frame(false)
+                                                .text_color(TEXT_PRIMARY),
+                                        );
+                                        let d_line_col = if d_resp.has_focus() {
+                                            Color32::from_rgb(62, 166, 255)
+                                        } else {
+                                            Color32::from_rgb(90, 90, 90)
+                                        };
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(d_resp.rect.left(), d_resp.rect.bottom() + 2.0),
+                                                pos2(d_resp.rect.right(), d_resp.rect.bottom() + 2.0),
+                                            ],
+                                            Stroke::new(if d_resp.has_focus() { 1.8_f32 } else { 1.0_f32 }, d_line_col),
+                                        );
+                                        ui.add_space(22.0);
+
+                                        // Privacy dropdown trigger (Globe / Link / Lock icon + label + ⌄)
+                                        ui.label(RichText::new("Privacy").size(12.0).color(TEXT_SECONDARY));
+                                        ui.add_space(4.0);
+                                        let drop_w = 190.0_f32;
+                                        let (prect, presp) = ui.allocate_exact_size(
+                                            Vec2::new(drop_w, 34.0),
+                                            Sense::click(),
+                                        );
+                                        priv_anchor = Some(prect);
+                                        let priv_icon = match v.playlist_edit_privacy.as_str() {
+                                            "Public" => Icon::Globe,
+                                            "Private" => Icon::Lock,
+                                            _ => Icon::Link,
+                                        };
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(prect.left() + 10.0, prect.center().y),
+                                            16.0,
+                                            priv_icon,
+                                            TEXT_PRIMARY,
+                                        );
+                                        ui.painter().text(
+                                            pos2(prect.left() + 32.0, prect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            v.playlist_edit_privacy.as_str(),
+                                            egui::FontId::proportional(14.0),
+                                            TEXT_PRIMARY,
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(prect.right() - 10.0, prect.center().y),
+                                            13.0,
+                                            Icon::ChevronDown,
+                                            TEXT_SECONDARY,
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(prect.left(), prect.bottom()),
+                                                pos2(prect.right(), prect.bottom()),
+                                            ],
+                                            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 90)),
+                                        );
+                                        if presp.clicked() {
+                                            *v.playlist_privacy_menu_open = !*v.playlist_privacy_menu_open;
+                                            *v.playlist_voting_menu_open = false;
+                                        }
+                                        ui.add_space(18.0);
+
+                                        // Voting dropdown trigger (Vote icon + Everyone / Collaborators only / Voting off + ⌄)
+                                        ui.label(RichText::new("Voting").size(12.0).color(TEXT_SECONDARY));
+                                        ui.add_space(4.0);
+                                        let (vrect, vresp) = ui.allocate_exact_size(
+                                            Vec2::new(drop_w, 34.0),
+                                            Sense::click(),
+                                        );
+                                        vote_anchor = Some(vrect);
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(vrect.left() + 10.0, vrect.center().y),
+                                            16.0,
+                                            Icon::Vote,
+                                            TEXT_PRIMARY,
+                                        );
+                                        ui.painter().text(
+                                            pos2(vrect.left() + 32.0, vrect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            v.playlist_edit_voting.as_str(),
+                                            egui::FontId::proportional(14.0),
+                                            TEXT_PRIMARY,
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(vrect.right() - 10.0, vrect.center().y),
+                                            13.0,
+                                            Icon::ChevronDown,
+                                            TEXT_SECONDARY,
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(vrect.left(), vrect.bottom()),
+                                                pos2(vrect.right(), vrect.bottom()),
+                                            ],
+                                            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 90)),
+                                        );
+                                        if vresp.clicked() {
+                                            *v.playlist_voting_menu_open = !*v.playlist_voting_menu_open;
+                                            *v.playlist_privacy_menu_open = false;
+                                        }
+
+                                        ui.add_space(26.0);
+                                        // Bottom-right Cancel + Save pill (GENERAL tab)
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ytm_white_pill_btn(ui, "Save").clicked() {
+                                                let t = v.playlist_edit_title.trim().to_string();
+                                                let d = v.playlist_edit_desc.trim().to_string();
+                                                let p = v.playlist_edit_privacy.clone();
+                                                if !t.is_empty() {
+                                                    intents.push(UiIntent::EditPlaylist {
+                                                        browse_id: detail.browse_id.clone(),
+                                                        title: t,
+                                                        description: d,
+                                                        privacy: p,
+                                                    });
+                                                    *v.playlist_privacy_menu_open = false;
+                                                    *v.playlist_voting_menu_open = false;
+                                                    *v.playlist_edit_open = false;
+                                                }
+                                            }
+                                            ui.add_space(8.0);
+                                            let cancel_btn = egui::Button::new(
+                                                RichText::new("Cancel").size(13.5).strong().color(TEXT_PRIMARY),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(18))
+                                            .min_size(Vec2::new(72.0, 34.0));
+                                            if ui.add(cancel_btn).clicked() {
+                                                *v.playlist_privacy_menu_open = false;
+                                                *v.playlist_voting_menu_open = false;
+                                                *v.playlist_edit_open = false;
+                                            }
+                                        });
+                                    } else {
+                                        // Exact desktop `music.youtube.com` COLLABORATE tab!
+                                        // Row 1: Collaborate toggle
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Collaborate")
+                                                        .size(15.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    RichText::new("Collaborators can add videos")
+                                                        .size(12.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ytm_toggle_switch(ui, v.playlist_collab_enabled, true)
+                                                        .clicked()
+                                                    {
+                                                        if !*v.playlist_collab_enabled
+                                                            && v.playlist_edit_voting.as_str()
+                                                                == "Collaborators only"
+                                                        {
+                                                            *v.playlist_edit_voting =
+                                                                "Voting off".to_string();
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.add_space(18.0);
+
+                                        // Row 2: Allow new collaborators toggle (dimmed when Collaborate is off)
+                                        let collab_on = *v.playlist_collab_enabled;
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Allow new collaborators")
+                                                        .size(15.0)
+                                                        .color(if collab_on { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                                );
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Turn off to prevent new people from adding videos",
+                                                    )
+                                                    .size(12.5)
+                                                    .color(if collab_on { TEXT_SECONDARY } else { Color32::from_rgb(95, 95, 95) }),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let _ = ytm_toggle_switch(
+                                                        ui,
+                                                        v.playlist_collab_allow_new,
+                                                        collab_on,
+                                                    );
+                                                },
+                                            );
+                                        });
+
+                                        ui.add_space(18.0);
+
+                                        // Row 3: Rounded dark pill `[Copy icon] Copy invite link`
+                                        let (crect, cresp) = ui.allocate_exact_size(
+                                            Vec2::new(158.0, 36.0),
+                                            Sense::click(),
+                                        );
+                                        let pill_bg = if cresp.hovered() {
+                                            Color32::from_rgb(62, 62, 62)
+                                        } else {
+                                            Color32::from_rgb(48, 48, 48)
+                                        };
+                                        ui.painter().rect_filled(crect, CornerRadius::same(18), pill_bg);
+                                        paint_icon(
+                                            ui.painter(),
+                                            pos2(crect.left() + 22.0, crect.center().y),
+                                            15.0,
+                                            Icon::Copy,
+                                            TEXT_PRIMARY,
+                                        );
+                                        ui.painter().text(
+                                            pos2(crect.left() + 40.0, crect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            "Copy invite link",
+                                            egui::FontId::proportional(13.5),
+                                            TEXT_PRIMARY,
+                                        );
+                                        if cresp.clicked() {
+                                            intents.push(UiIntent::CopyText {
+                                                text: playlist_share_url.clone(),
+                                                toast: "Invite link copied".into(),
+                                            });
+                                        }
+
+                                        ui.add_space(28.0);
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(ui.min_rect().left(), ui.cursor().top()),
+                                                pos2(ui.min_rect().left() + field_w, ui.cursor().top()),
+                                            ],
+                                            Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)),
+                                        );
+                                        ui.add_space(14.0);
+
+                                        // Bottom-right solid white `Done` pill (exact YTM Collaborate footer!)
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ytm_white_pill_btn(ui, "Done").clicked() {
+                                                *v.playlist_edit_open = false;
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+
+                    // Real floating Privacy dropdown menu (Public / Unlisted / Private with icons & descriptions!)
+                    let mut sub_menu_rect: Option<egui::Rect> = None;
+                    if *v.playlist_privacy_menu_open {
+                        if let Some(pa) = priv_anchor {
+                            let resp = egui::Area::new(egui::Id::new("ytm_privacy_dropdown"))
+                                .order(egui::Order::Debug)
+                                .fixed_pos(pos2(pa.left(), pa.top()))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(40, 40, 40))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(0, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(276.0);
+                                            for (icon, name, desc) in [
+                                                (Icon::Globe, "Public", "Anyone can search for and view"),
+                                                (Icon::Link, "Unlisted", "Anyone with the link can view"),
+                                                (Icon::Lock, "Private", "Only you can view"),
+                                            ] {
+                                                let sel = v.playlist_edit_privacy.as_str() == name;
+                                                if ytm_rich_dropdown_row(ui, Some(icon), name, desc, sel, true)
+                                                    .clicked()
+                                                {
+                                                    *v.playlist_edit_privacy = name.to_string();
+                                                    *v.playlist_privacy_menu_open = false;
+                                                }
+                                            }
+                                        });
+                                });
+                            sub_menu_rect = Some(resp.response.rect);
+                        }
+                    }
+
+                    // Real floating Voting dropdown menu (Everyone / Collaborators only / Voting off!)
+                    if *v.playlist_voting_menu_open {
+                        if let Some(va) = vote_anchor {
+                            let collab_on = *v.playlist_collab_enabled;
+                            let resp = egui::Area::new(egui::Id::new("ytm_voting_dropdown"))
+                                .order(egui::Order::Debug)
+                                .fixed_pos(pos2(va.left(), va.top()))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(40, 40, 40))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(0, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(250.0);
+                                            for (name, desc, enabled) in [
+                                                ("Everyone", "Anyone can vote", true),
+                                                ("Collaborators only", "Only collaborators can vote", collab_on),
+                                                ("Voting off", "No one can vote", true),
+                                            ] {
+                                                let sel = v.playlist_edit_voting.as_str() == name;
+                                                if ytm_rich_dropdown_row(ui, None, name, desc, sel, enabled)
+                                                    .clicked()
+                                                    && enabled
+                                                {
+                                                    *v.playlist_edit_voting = name.to_string();
+                                                    *v.playlist_voting_menu_open = false;
+                                                }
+                                            }
+                                        });
+                                });
+                            sub_menu_rect = Some(resp.response.rect);
+                        }
+                    }
+
+                    if ctx.input(|i| i.pointer.any_pressed()) {
+                        if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                            let in_sub = sub_menu_rect.map(|r| r.contains(pt)).unwrap_or(false);
+                            let in_priv = priv_anchor.map(|r| r.contains(pt)).unwrap_or(false);
+                            let in_vote = vote_anchor.map(|r| r.contains(pt)).unwrap_or(false);
+                            if *v.playlist_privacy_menu_open && !in_sub && !in_priv {
+                                *v.playlist_privacy_menu_open = false;
+                            } else if *v.playlist_voting_menu_open && !in_sub && !in_vote {
+                                *v.playlist_voting_menu_open = false;
+                            } else if !area_resp.response.rect.contains(pt) && !in_sub {
+                                *v.playlist_privacy_menu_open = false;
+                                *v.playlist_voting_menu_open = false;
+                                *v.playlist_edit_open = false;
+                            }
+                        }
+                    }
+                }
+
+                // Exact desktop `music.youtube.com` Share Dialog (WhatsApp, X, Facebook, Messages,
+                // Email, Reddit circular buttons + URL box with Copy pill + Invite collaborators!)
+                if *v.playlist_share_open {
+                    let ctx = ui.ctx().clone();
+                    let screen = ctx.screen_rect();
+                    let scrim = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("ytm_share_scrim"),
+                    ));
+                    scrim.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 155));
+
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        *v.playlist_share_open = false;
+                    }
+
+                    let modal_w = 500.0_f32.min(screen.width() - 40.0);
+                    let enc_url = url::form_urlencoded::byte_serialize(playlist_share_url.as_bytes())
+                        .collect::<String>();
+                    let enc_title = url::form_urlencoded::byte_serialize(detail.title.as_bytes())
+                        .collect::<String>();
+
+                    let area_resp = egui::Area::new(egui::Id::new("ytm_share_playlist_modal"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(&ctx, |ui| {
+                            Frame::new()
+                                .fill(Color32::from_rgb(33, 33, 33))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(24, 20))
+                                .show(ui, |ui| {
+                                    ui.set_width(modal_w - 48.0);
+
+                                    // Header: "Share" + X close button
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Share").size(18.0).color(TEXT_PRIMARY));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                15.0,
+                                                30.0,
+                                                TEXT_SECONDARY,
+                                                Color32::WHITE,
+                                                "Close",
+                                            )
+                                            .clicked()
+                                            {
+                                                *v.playlist_share_open = false;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(18.0);
+
+                                    // 6 Share target circular icons matching desktop YTM!
+                                    let targets: [(&str, Color32, String); 6] = [
+                                        (
+                                            "WhatsApp",
+                                            Color32::from_rgb(37, 211, 102),
+                                            format!("https://api.whatsapp.com/send?text={enc_url}"),
+                                        ),
+                                        (
+                                            "X",
+                                            Color32::from_rgb(10, 10, 10),
+                                            format!("https://twitter.com/intent/tweet?text={enc_title}&url={enc_url}"),
+                                        ),
+                                        (
+                                            "Facebook",
+                                            Color32::from_rgb(24, 119, 242),
+                                            format!("https://www.facebook.com/sharer/sharer.php?u={enc_url}"),
+                                        ),
+                                        (
+                                            "Messages",
+                                            Color32::WHITE,
+                                            format!("sms:?body={enc_url}"),
+                                        ),
+                                        (
+                                            "Email",
+                                            Color32::from_rgb(136, 136, 136),
+                                            format!("mailto:?subject={enc_title}&body={enc_url}"),
+                                        ),
+                                        (
+                                            "Reddit",
+                                            Color32::from_rgb(255, 69, 0),
+                                            format!("https://www.reddit.com/submit?url={enc_url}&title={enc_title}"),
+                                        ),
+                                    ];
+
+                                    ui.horizontal(|ui| {
+                                        let slot_w = (modal_w - 48.0) / 6.0;
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        for (idx, (label, bg, href)) in targets.into_iter().enumerate() {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(slot_w, 78.0),
+                                                egui::Layout::top_down(egui::Align::Center),
+                                                |ui| {
+                                                    let (crect, cresp) = ui.allocate_exact_size(
+                                                        Vec2::splat(52.0),
+                                                        Sense::click(),
+                                                    );
+                                                    ui.painter().circle_filled(crect.center(), 25.0, bg);
+                                                    paint_share_brand_icon(
+                                                        ui.painter(),
+                                                        crect.center(),
+                                                        25.0,
+                                                        idx,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .size(11.5)
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    if cresp.clicked() {
+                                                        open_in_shell(&href);
+                                                        *v.playlist_share_open = false;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(18.0);
+
+                                    // Rounded URL box with Copy pill button (exact desktop YTM!)
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(18, 18, 18))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 60, 60)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(14, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let url_w = (modal_w - 48.0 - 28.0 - 82.0).max(120.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(url_w, 28.0),
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&playlist_share_url)
+                                                                    .size(13.5)
+                                                                    .color(TEXT_PRIMARY),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let copy_btn = egui::Button::new(
+                                                            RichText::new("Copy")
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .fill(Color32::from_rgb(33, 33, 33))
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 76, 76)))
+                                                        .corner_radius(CornerRadius::same(16))
+                                                        .min_size(Vec2::new(66.0, 30.0));
+                                                        if ui.add(copy_btn).clicked() {
+                                                            intents.push(UiIntent::CopyText {
+                                                                text: playlist_share_url.clone(),
+                                                                toast: "Link copied to clipboard".into(),
+                                                            });
+                                                            *v.playlist_share_open = false;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+
+                                    ui.add_space(16.0);
+
+                                    // Bottom row: "Invite collaborators" -> opens Collaborate tab cleanly!
+                                    if ytm_menu_row(ui, Icon::PersonAdd, "Invite collaborators").clicked() {
+                                        *v.playlist_share_open = false;
+                                        *v.playlist_edit_tab = 1;
+                                        *v.playlist_edit_title = detail.title.clone();
+                                        *v.playlist_edit_desc =
+                                            detail.description.clone().unwrap_or_default();
+                                        *v.playlist_edit_open = true;
+                                    }
+                                });
+                        });
+
+                    if ctx.input(|i| i.pointer.any_pressed()) {
+                        if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                            if !area_resp.response.rect.contains(pt) {
+                                *v.playlist_share_open = false;
+                            }
+                        }
+                    }
+                }
+
+                // Inline Delete Playlist confirmation dialog
+                if *v.playlist_confirm_delete {
+                    let ctx = ui.ctx().clone();
+                    egui::Window::new("Delete playlist")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .frame(
+                            Frame::new()
+                                .fill(Color32::from_rgb(33, 33, 33))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 60, 60)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(20)),
+                        )
+                        .show(&ctx, |ui| {
+                            ui.set_min_width(340.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Are you sure you want to delete \"{}\"?",
+                                    detail.title
+                                ))
+                                .size(14.0)
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                let del_btn = egui::Button::new(
+                                    RichText::new("Delete")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(220, 38, 38))
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(Vec2::new(88.0, 34.0));
+                                if ui.add(del_btn).clicked() {
+                                    *v.playlist_confirm_delete = false;
+                                    intents.push(UiIntent::DeletePlaylist {
+                                        browse_id: detail.browse_id.clone(),
+                                        title: detail.title.clone(),
+                                    });
+                                }
+                                if ytm_outline_pill_btn(ui, "Cancel").clicked() {
+                                    *v.playlist_confirm_delete = false;
+                                }
+                            });
+                        });
+                }
+            },
+        );
+
+        ui.add_space(24.0);
+
+        // Right column: desktop YTM `Sort` bar + optional "Find in playlist" input + virtualized tracklist!
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let sort_btn = egui::Button::new(
+                    RichText::new(format!("≡  {}", v.playlist_sort.label()))
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(sort_btn).on_hover_text("Change sort order").clicked() {
+                    *v.playlist_sort = v.playlist_sort.cycle();
+                }
+
+                if *v.playlist_find_open {
+                    ui.add_space(12.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_premultiplied(24, 24, 24, 24))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(46, 46, 46, 46)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (sr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                paint_icon(ui.painter(), sr.center(), 13.0, Icon::Search, TEXT_SECONDARY);
+                                ui.add_sized(
+                                    [200.0, 20.0],
+                                    egui::TextEdit::singleline(v.playlist_find_query)
+                                        .frame(false)
+                                        .hint_text("Find in playlist..."),
+                                );
+                                if icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    11.0,
+                                    20.0,
+                                    TEXT_SECONDARY,
+                                    Color32::WHITE,
+                                    "Close filter",
+                                )
+                                .clicked()
+                                {
+                                    v.playlist_find_query.clear();
+                                    *v.playlist_find_open = false;
+                                }
+                            });
+                        });
+                }
+            });
+            ui.add_space(4.0);
+
+            // Compute filtered & sorted index mapping without cloning all tracks unnecessarily
+            let filter_q = v.playlist_find_query.trim().to_ascii_lowercase();
+            let mut order: Vec<usize> = (0..detail.tracks.len())
+                .filter(|&idx| {
+                    if filter_q.is_empty() {
+                        return true;
+                    }
+                    let t = &detail.tracks[idx];
+                    t.title.to_ascii_lowercase().contains(&filter_q)
+                        || t.artist_display().to_ascii_lowercase().contains(&filter_q)
+                        || t.album
+                            .as_deref()
+                            .map(|a| a.to_ascii_lowercase().contains(&filter_q))
+                            .unwrap_or(false)
+                })
+                .collect();
+            match *v.playlist_sort {
+                PlaylistSort::Default => {}
+                PlaylistSort::Title => order.sort_by(|&a, &b| {
+                    detail.tracks[a]
+                        .title
+                        .to_ascii_lowercase()
+                        .cmp(&detail.tracks[b].title.to_ascii_lowercase())
+                }),
+                PlaylistSort::Artist => order.sort_by(|&a, &b| {
+                    detail.tracks[a]
+                        .artist_display()
+                        .to_ascii_lowercase()
+                        .cmp(&detail.tracks[b].artist_display().to_ascii_lowercase())
+                }),
+                PlaylistSort::Duration => order.sort_by(|&a, &b| {
+                    detail.tracks[a]
+                        .duration_secs
+                        .unwrap_or(0)
+                        .cmp(&detail.tracks[b].duration_secs.unwrap_or(0))
+                }),
+            }
+
+            let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
+            ScrollArea::vertical()
+                .id_salt(("playlist_rows", &detail.browse_id))
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, order.len(), |ui, row_range| {
+                    for row_i in row_range {
+                        let track = &detail.tracks[order[row_i]];
+                        let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                        let is_dl = v.offline.is_downloaded(&track.video_id);
+                        let dl_st = v.offline.download_status(&track.video_id);
+                        if let Some(act) = render_track_row(
+                            ui,
+                            None,
+                            track,
+                            is_cur,
+                            is_dl,
+                            dl_st.as_ref(),
+                            v.settings.compact_mode,
+                            v.settings.offline_mode,
+                            false,
+                            accent,
+                            v.images,
+                        ) {
+                            match act {
+                                TrackRowAction::Play => {
+                                    let ordered_tracks: Vec<Track> =
+                                        order.iter().map(|&idx| detail.tracks[idx].clone()).collect();
+                                    intents.push(UiIntent::PlayList {
+                                        tracks: ordered_tracks,
+                                        start_index: row_i,
+                                        shuffle: false,
+                                    });
+                                }
+                                TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                                TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::DeleteOffline => {}
+                            }
+                        }
+                    }
+                });
+        });
+    });
+}
+
+/// Sleek YouTube Music Material pill toggle switch (white track when ON, dark muted when OFF).
+fn ytm_toggle_switch(ui: &mut Ui, value: &mut bool, enabled: bool) -> egui::Response {
+    let size = Vec2::new(42.0, 22.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if enabled && resp.clicked() {
+        *value = !*value;
+    }
+    let track_col = if !enabled {
+        Color32::from_rgb(70, 70, 70)
+    } else if *value {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(100, 100, 100)
+    };
+    let knob_col = if !enabled {
+        Color32::from_rgb(38, 38, 38)
+    } else {
+        Color32::from_rgb(20, 20, 20)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(11), track_col);
+    let knob_x = if *value {
+        rect.right() - 11.0
+    } else {
+        rect.left() + 11.0
+    };
+    ui.painter()
+        .circle_filled(pos2(knob_x, rect.center().y), 8.0, knob_col);
+    resp
+}
+
+/// Rich two-line dropdown menu row matching desktop `music.youtube.com` Privacy & Voting menus!
+fn ytm_rich_dropdown_row(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let w = ui.available_width();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), sense);
+    let bg = if selected {
+        Color32::from_rgb(66, 66, 66)
+    } else if enabled && resp.hovered() {
+        Color32::from_rgb(54, 54, 54)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    }
+
+    let text_x = if let Some(ic) = icon {
+        paint_icon(
+            ui.painter(),
+            pos2(rect.left() + 26.0, rect.center().y),
+            18.0,
+            ic,
+            if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+        );
+        rect.left() + 56.0
+    } else {
+        rect.left() + 20.0
+    };
+
+    let title_col = if enabled { Color32::WHITE } else { Color32::from_rgb(112, 112, 112) };
+    let sub_col = if enabled { TEXT_SECONDARY } else { Color32::from_rgb(96, 96, 96) };
+    ui.painter().text(
+        pos2(text_x, rect.top() + 18.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(14.5),
+        title_col,
+    );
+    ui.painter().text(
+        pos2(text_x, rect.top() + 38.0),
+        egui::Align2::LEFT_CENTER,
+        subtitle,
+        egui::FontId::proportional(12.5),
+        sub_col,
+    );
+    resp
+}
+
+fn playlist_url_for_browse_id(browse_id: &str) -> String {
+    if let Some(list_id) = browse_id.strip_prefix("VL") {
+        format!("https://music.youtube.com/playlist?list={list_id}")
+    } else if browse_id.starts_with("PL") || browse_id.starts_with("OLAK") {
+        format!("https://music.youtube.com/playlist?list={browse_id}")
+    } else {
+        format!("https://music.youtube.com/browse/{browse_id}")
+    }
+}
+
+/// Single dark context-menu row matching desktop `music.youtube.com` `⋮` playlist menu.
+fn ytm_menu_row(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_premultiplied(24, 24, 24, 24),
+        );
+    }
+    paint_icon(
+        ui.painter(),
+        pos2(rect.left() + 20.0, rect.center().y),
+        16.0,
+        icon,
+        TEXT_PRIMARY,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 46.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        TEXT_PRIMARY,
+    );
+    resp
+}
+
+/// Circular action button used on YTM Playlist pages (big solid white Play circle or translucent dark secondary circles).
+fn ytm_circle_action_btn(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_size: f32,
+    diameter: f32,
+    primary_white: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let bg = if primary_white {
+        if resp.hovered() {
+            Color32::from_rgb(235, 235, 235)
+        } else {
+            Color32::WHITE
+        }
+    } else if resp.hovered() {
+        Color32::from_rgba_premultiplied(46, 46, 46, 46)
+    } else {
+        Color32::from_rgba_premultiplied(26, 26, 26, 26)
+    };
+    let fg = if primary_white { Color32::BLACK } else { Color32::WHITE };
+
+    ui.painter().circle_filled(rect.center(), diameter * 0.5, bg);
+    paint_icon(ui.painter(), rect.center(), icon_size, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+/// Exact YouTube Music desktop "Now Playing + Up Next" split player overlay!
+pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+    if let Some(track) = v.current_track {
+        if let Some(bd) = v.images.get_blurred_backdrop(
+            track.local_thumb_path.as_deref(),
+            track.thumbnail_url.as_deref(),
+        ) {
+            let full_rect = ui.max_rect();
+            let total_h = v.backdrop_total_h;
+            let bd_rect = egui::Rect::from_min_size(
+                egui::pos2(full_rect.left() - 32.0, full_rect.top() - 20.0),
+                Vec2::new(full_rect.width() + 64.0, (total_h - 64.0).max(200.0)),
+            );
+            paint_blurred_cover_backdrop(ui.painter(), bd_rect, &bd, 64.0 / total_h, 1.0);
+        }
+    }
+    let total_w = ui.available_width();
+    let left_w = (total_w * 0.52).clamp(280.0, 560.0);
+
+    ui.horizontal_top(|ui| {
+        // Left: Large centered album artwork
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space(((ui.available_height() - 400.0) * 0.42).max(16.0));
+                let art_sz = (left_w - 64.0).clamp(220.0, 380.0);
+                if let Some(track) = v.current_track {
+                    let tex = v.images.get_or_load_hi_res(
+                        track.local_thumb_path.as_deref(),
+                        track.thumbnail_url.as_deref(),
+                    );
+                    draw_thumb(ui, tex.as_ref(), Vec2::splat(art_sz), 14, accent, false);
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(&track.title).size(20.0).strong().color(TEXT_PRIMARY));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(track.artist_display()).size(14.0).color(TEXT_SECONDARY));
+                } else {
+                    draw_thumb(ui, None, Vec2::splat(art_sz), 14, accent, false);
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("No song playing").size(16.0).color(TEXT_MUTED));
+                }
+            },
+        );
+
+        ui.add_space(20.0);
+
+        // Right: UP NEXT queue panel (exact desktop YTM active white underline tab header!)
+        ui.vertical(|ui| {
+            ui.add_space(8.0);
+            let header_row = ui.horizontal(|ui| {
+                let lbl = ui.label(RichText::new("UP NEXT").size(13.5).strong().color(Color32::WHITE));
+                // Crisp 2px white active tab underline beneath "UP NEXT"
+                let r = lbl.rect;
+                ui.painter().line_segment(
+                    [pos2(r.left(), r.bottom() + 6.0), pos2(r.right(), r.bottom() + 6.0)],
+                    Stroke::new(2.0_f32, Color32::WHITE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !v.queue.is_empty() && ui.small_button("Clear").clicked() {
+                        intents.push(UiIntent::ClearQueue);
+                    }
+                    if ui.checkbox(&mut v.settings.auto_radio, "Autoplay").changed() {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+                });
+            });
+            let _ = header_row;
+            ui.add_space(6.0);
+            ui.painter().line_segment(
+                [
+                    pos2(ui.min_rect().left(), ui.cursor().top()),
+                    pos2(ui.max_rect().right(), ui.cursor().top()),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+            );
+            ui.add_space(8.0);
+
+            if v.queue.is_empty() {
+                ui.label(RichText::new("Queue is empty").color(TEXT_MUTED));
+                return;
+            }
+
+            ScrollArea::vertical()
+                .id_salt("up_next_rows_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, 54.0, v.queue.len(), |ui, row_range| {
+                for i in row_range {
+                    let track = &v.queue[i];
+                    let is_cur = v.queue_index == Some(i);
+                    let bg = if is_cur {
+                        Color32::from_rgba_premultiplied(16, 16, 16, 16)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let tex = v.images.get_or_load_row(
+                                    track.local_thumb_path.as_deref(),
+                                    track.thumbnail_url.as_deref(),
+                                );
+                                let art_resp = draw_thumb(ui, tex.as_ref(), Vec2::splat(40.0), 8, accent, !is_cur);
+                                if is_cur {
+                                    ui.painter().rect_filled(
+                                        art_resp.rect,
+                                        CornerRadius::same(8),
+                                        Color32::from_rgba_premultiplied(0, 0, 0, 140),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        art_resp.rect.center(),
+                                        15.0,
+                                        Icon::VolumeHigh,
+                                        Color32::WHITE,
+                                    );
+                                }
+                                if art_resp.clicked() {
+                                    intents.push(UiIntent::JumpQueue(i));
+                                }
+                                ui.add_space(4.0);
+                                let w = (ui.available_width() - 120.0).max(100.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w, 40.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&track.title)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(if is_cur { Color32::WHITE } else { TEXT_PRIMARY }),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                            .clicked()
+                                        {
+                                            intents.push(UiIntent::JumpQueue(i));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(track.artist_display())
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if icon_button(ui, Icon::Close, 11.0, 22.0, TEXT_MUTED, Color32::WHITE, "Remove").clicked() {
+                                        intents.push(UiIntent::RemoveQueueAt(i));
+                                    }
+                                    if i + 1 < v.queue.len()
+                                        && icon_button(ui, Icon::ChevronDown, 12.0, 22.0, TEXT_MUTED, Color32::WHITE, "Move down").clicked()
+                                    {
+                                        intents.push(UiIntent::MoveQueue { from: i, to: i + 1 });
+                                    }
+                                    if i > 0
+                                        && icon_button(ui, Icon::ChevronUp, 12.0, 22.0, TEXT_MUTED, Color32::WHITE, "Move up").clicked()
+                                    {
+                                        intents.push(UiIntent::MoveQueue { from: i, to: i - 1 });
+                                    }
+                                    ui.label(
+                                        RichText::new(track.duration_display())
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+                        });
+                }
+            });
+        });
+    });
+}
+
+pub fn render_settings(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+    ui.label(RichText::new("Settings").size(26.0).strong().color(TEXT_PRIMARY));
+    ui.add_space(12.0);
+
+    ui.horizontal_wrapped(|ui| {
+        for (tab, label) in [
+            (SettingsSubTab::Account, "Account"),
+            (SettingsSubTab::PlaybackOffline, "Playback & Downloads"),
+            (SettingsSubTab::PopupNotification, "Notifications"),
+            (SettingsSubTab::Keybinds, "Keybinds"),
+            (SettingsSubTab::Appearance, "Appearance"),
+        ] {
+            let sel = *v.settings_subtab == tab;
+            let btn = egui::Button::new(
+                RichText::new(label)
+                    .size(13.0)
+                    .color(if sel { Color32::BLACK } else { TEXT_PRIMARY }),
+            )
+            .fill(if sel { Color32::WHITE } else { BG_CHIP })
+            .corner_radius(CornerRadius::same(16))
+            .min_size(Vec2::new(0.0, 32.0));
+            if ui.add(btn).clicked() {
+                *v.settings_subtab = tab;
+            }
+        }
+    });
+    ui.add_space(16.0);
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match *v.settings_subtab {
+        SettingsSubTab::Account => {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("YouTube Music account").size(16.5).strong());
+                    ui.add_space(8.0);
+
+                    if let Some(ref acct) = v.settings.account_info {
+                        ui.horizontal(|ui| {
+                            let av = v.images.get_or_load(None, acct.avatar_url.as_deref());
+                            draw_thumb(ui, av.as_ref(), Vec2::splat(48.0), 24, accent, false);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&acct.name).size(15.5).strong());
+                                if let Some(ref h) = acct.handle {
+                                    ui.label(RichText::new(h).color(TEXT_SECONDARY));
+                                }
+                                if let Some(ref em) = acct.email {
+                                    ui.label(RichText::new(em).size(12.0).color(TEXT_MUTED));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ytm_outline_pill_btn(ui, "Sign out").clicked() {
+                                    intents.push(UiIntent::SignOut);
+                                }
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_ytm_logo(ui, 36.0);
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Sign in to YouTube Music").size(16.0).strong());
+                                ui.label(
+                                    RichText::new("Access your Liked Music, playlists, personalized Home, and listening history.")
+                                        .size(13.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                        ui.add_space(14.0);
+
+                        if v.auth_busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Complete sign-in in the Google window...")
+                                        .size(13.5)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(10.0);
+                                if ytm_outline_pill_btn(ui, "Cancel").clicked() {
+                                    intents.push(UiIntent::CancelGoogleSignIn);
+                                }
+                            });
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Sign in with Google")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                )
+                                .fill(Color32::WHITE)
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(Vec2::new(168.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            intents.push(UiIntent::StartGoogleSignIn);
+                        }
+                    }
+
+                    if let Some((ok, msg)) = v.auth_status_msg {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .size(12.5)
+                                .color(if *ok { GREEN_OFFLINE } else { AMBER_WARN }),
+                        );
+                    }
+                });
+        }
+
+        SettingsSubTab::PlaybackOffline => {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Playback").size(16.5).strong());
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Audio quality:");
+                        egui::ComboBox::from_id_salt("audio_quality")
+                            .selected_text(v.settings.audio_quality.label())
+                            .show_ui(ui, |ui| {
+                                for q in [AudioQuality::High, AudioQuality::Medium, AudioQuality::Low] {
+                                    if ui.selectable_value(&mut v.settings.audio_quality, q, q.label()).changed() {
+                                        intents.push(UiIntent::SettingsChanged);
+                                    }
+                                }
+                            });
+                    });
+
+                    if ui.checkbox(&mut v.settings.normalize_loudness, "Volume normalization").changed() {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+                    if ui.checkbox(&mut v.settings.auto_radio, "Autoplay similar songs when queue ends").changed() {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+                    if ui.checkbox(&mut v.settings.prefer_m4a_downloads, "Prefer M4A format for downloads").changed() {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
+                    ui.label(RichText::new("Offline downloads").size(16.5).strong());
+                    ui.add_space(6.0);
+                    let mut off = v.settings.offline_mode;
+                    if ui.checkbox(&mut off, "Offline mode").changed() {
+                        intents.push(UiIntent::ToggleOfflineMode(off));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [(ui.available_width() - 180.0).max(200.0), 30.0],
+                            egui::TextEdit::singleline(v.download_dir_draft),
+                        );
+                        if ui.button("Apply").clicked() {
+                            intents.push(UiIntent::ApplyDownloadDir(v.download_dir_draft.clone()));
+                        }
+                        if ui.button("Open").clicked() {
+                            open_in_shell(&v.settings.download_dir.to_string_lossy());
+                        }
+                    });
+                });
+        }
+
+        SettingsSubTab::PopupNotification => {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Now-playing popup").size(16.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ytm_white_pill_btn(ui, "Preview").clicked() {
+                                intents.push(UiIntent::TestPopup);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    let mut changed = false;
+                    changed |= ui
+                        .checkbox(&mut v.settings.popup.enabled, "Show popup when changing songs")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut v.settings.popup.show_controls, "Show playback controls on popup")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut v.settings.popup.only_when_unfocused, "Only show when app is in background")
+                        .changed();
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Position:");
+                        egui::ComboBox::from_id_salt("popup_pos")
+                            .selected_text(v.settings.popup.position.label())
+                            .show_ui(ui, |ui| {
+                                for pos in PopupPosition::ALL {
+                                    if ui.selectable_value(&mut v.settings.popup.position, *pos, pos.label()).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Duration (seconds):");
+                        changed |= ui
+                            .add(egui::Slider::new(&mut v.settings.popup.duration_secs, 2.0..=15.0).step_by(0.5))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Opacity:");
+                        changed |= ui
+                            .add(egui::Slider::new(&mut v.settings.popup.opacity, 0.60..=1.0).step_by(0.02))
+                            .changed();
+                    });
+
+                    if changed {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Discord Rich Presence").size(16.5).strong());
+                        ui.add_space(8.0);
+                        if !v.settings.discord_rpc_enabled {
+                            badge_pill(ui, "Off", TEXT_MUTED);
+                        } else if v.discord_connected {
+                            badge_pill(ui, "Connected", GREEN_OFFLINE);
+                        } else {
+                            badge_pill(ui, "Waiting for Discord", AMBER_WARN);
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let mut rpc_changed = false;
+                    rpc_changed |= ui
+                        .checkbox(
+                            &mut v.settings.discord_rpc_enabled,
+                            "Show currently playing song on Discord",
+                        )
+                        .changed();
+                    rpc_changed |= ui
+                        .checkbox(
+                            &mut v.settings.discord_rpc_show_buttons,
+                            "Include \"Listen on YouTube Music\" link button",
+                        )
+                        .changed();
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Custom Application ID (optional):").size(12.5).color(TEXT_SECONDARY));
+                        let resp = ui.add_sized(
+                            [210.0, 28.0],
+                            egui::TextEdit::singleline(&mut v.settings.discord_rpc_client_id)
+                                .hint_text("Default YouTube Music ID"),
+                        );
+                        if resp.lost_focus() {
+                            rpc_changed = true;
+                        }
+                    });
+
+                    if rpc_changed {
+                        intents.push(UiIntent::DiscordRpcChanged);
+                    }
+                });
+        }
+
+        SettingsSubTab::Keybinds => {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Media keybinds").size(16.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ytm_outline_pill_btn(ui, "Reset").clicked() {
+                                intents.push(UiIntent::ResetDefaultKeybinds);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    if ui
+                        .checkbox(&mut v.settings.global_keybinds_enabled, "Enable global hotkeys")
+                        .changed()
+                    {
+                        intents.push(UiIntent::HotkeysChanged);
+                    }
+
+                    if !v.hotkey_report.conflicts.is_empty() {
+                        ui.add_space(6.0);
+                        for (act, reason) in &v.hotkey_report.conflicts {
+                            ui.label(
+                                RichText::new(format!("{}: {reason}", act.label()))
+                                    .size(12.0)
+                                    .color(AMBER_WARN),
+                            );
+                        }
+                    }
+
+                    if let Some(rec) = v.recording_keybind {
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36))
+                            .stroke(Stroke::new(1.0_f32, accent))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Press keys for \"{}\" (Esc to cancel)...",
+                                            rec.label()
+                                        ))
+                                        .strong(),
+                                    );
+                                    if ui.button("Cancel").clicked() {
+                                        intents.push(UiIntent::CancelRecordingKeybind);
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    for &action in KeybindAction::ALL {
+                        let entry = v.settings.keybinds.entry(action).or_insert_with(|| {
+                            crate::config::KeybindEntry {
+                                enabled: false,
+                                combo: None,
+                            }
+                        });
+
+                        let is_recording = v.recording_keybind == Some(action);
+                        let mut toggled = false;
+
+                        Frame::new()
+                            .fill(Color32::from_rgb(16, 16, 16))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut entry.enabled, "").changed() {
+                                        toggled = true;
+                                    }
+                                    ui.label(RichText::new(action.label()).size(13.5));
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Clear").clicked() {
+                                            intents.push(UiIntent::ClearKeybind(action));
+                                        }
+                                        let rec_btn = egui::Button::new(if is_recording {
+                                            "Press keys..."
+                                        } else {
+                                            "Bind"
+                                        })
+                                        .small()
+                                        .fill(if is_recording { accent } else { BG_CHIP });
+                                        if ui.add(rec_btn).clicked() {
+                                            if is_recording {
+                                                intents.push(UiIntent::CancelRecordingKeybind);
+                                            } else {
+                                                intents.push(UiIntent::StartRecordingKeybind(action));
+                                            }
+                                        }
+                                        let combo_txt = entry
+                                            .combo
+                                            .as_ref()
+                                            .map(|c| c.display())
+                                            .unwrap_or_else(|| "None".to_string());
+                                        badge_pill(
+                                            ui,
+                                            &combo_txt,
+                                            if entry.enabled && entry.combo.is_some() {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        );
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+
+                        if toggled {
+                            intents.push(UiIntent::HotkeysChanged);
+                        }
+                    }
+                });
+        }
+
+        SettingsSubTab::Appearance => {
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Appearance & window").size(16.5).strong());
+                    ui.add_space(8.0);
+
+                    let mut changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Accent:");
+                        for &theme in AccentTheme::ALL {
+                            let c = accent_color(theme);
+                            let sel = v.settings.accent == theme;
+                            let btn = egui::Button::new(
+                                RichText::new(theme.label())
+                                    .color(if sel { Color32::WHITE } else { TEXT_PRIMARY }),
+                            )
+                            .fill(if sel { c } else { BG_CHIP })
+                            .stroke(Stroke::new(1.2_f32, c));
+                            if ui.add(btn).clicked() {
+                                v.settings.accent = theme;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    changed |= ui.checkbox(&mut v.settings.compact_mode, "Compact track rows").changed();
+                    changed |= ui.checkbox(&mut v.settings.minimize_to_tray, "Minimize to system tray on close").changed();
+
+                    ui.horizontal(|ui| {
+                        ui.label("Artwork cache limit (MB):");
+                        changed |= ui
+                            .add(egui::Slider::new(&mut v.settings.max_thumbnail_cache_mb, 4..=64))
+                            .changed();
+                    });
+
+                    if changed {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Discord Rich Presence").size(16.5).strong());
+                        ui.add_space(8.0);
+                        if !v.settings.discord_rpc_enabled {
+                            badge_pill(ui, "Off", TEXT_MUTED);
+                        } else if v.discord_connected {
+                            badge_pill(ui, "Connected", GREEN_OFFLINE);
+                        } else {
+                            badge_pill(ui, "Waiting for Discord", AMBER_WARN);
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let mut rpc_changed = false;
+                    rpc_changed |= ui
+                        .checkbox(
+                            &mut v.settings.discord_rpc_enabled,
+                            "Show currently playing song on Discord",
+                        )
+                        .changed();
+                    rpc_changed |= ui
+                        .checkbox(
+                            &mut v.settings.discord_rpc_show_buttons,
+                            "Include \"Listen on YouTube Music\" link button",
+                        )
+                        .changed();
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Custom Application ID (optional):").size(12.5).color(TEXT_SECONDARY));
+                        let resp = ui.add_sized(
+                            [210.0, 28.0],
+                            egui::TextEdit::singleline(&mut v.settings.discord_rpc_client_id)
+                                .hint_text("Default YouTube Music ID"),
+                        );
+                        if resp.lost_focus() {
+                            rpc_changed = true;
+                        }
+                    });
+
+                    if rpc_changed {
+                        intents.push(UiIntent::DiscordRpcChanged);
+                    }
+                });
+        }
+    });
+}
+
+/// Sidebar row matching exact YouTube Music desktop navigation pill styling.
+pub fn sidebar_nav_item(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    collapsed: bool,
+) -> egui::Response {
+    let h = if collapsed { 48.0 } else { 42.0 };
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let bg = if active {
+        Color32::from_rgb(29, 29, 29)
+    } else if resp.hovered() {
+        Color32::from_rgb(22, 22, 22)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    }
+
+    let col = if active || resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+
+    if collapsed {
+        let ic = egui::pos2(rect.center().x, rect.center().y - 6.0);
+        paint_icon(ui.painter(), ic, 18.0, icon, col);
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.bottom() - 10.0),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(9.5),
+            col,
+        );
+    } else {
+        let ic = egui::pos2(rect.left() + 22.0, rect.center().y);
+        paint_icon(ui.painter(), ic, 18.0, icon, col);
+        ui.painter().text(
+            egui::pos2(rect.left() + 48.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.5),
+            col,
+        );
+    }
+
+    resp
+}
+
+/// Sidebar playlist shortcut item (exact YTM left sidebar playlist list).
+pub fn sidebar_playlist_item(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+    let bg = if active {
+        Color32::from_rgb(29, 29, 29)
+    } else if resp.hovered() {
+        Color32::from_rgb(22, 22, 22)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    }
+
+    let max_chars = ((w - 24.0) / 7.2).max(12.0) as usize;
+    let t_disp = truncate_str(title, max_chars);
+    let s_disp = truncate_str(subtitle, max_chars + 4);
+
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.top() + 15.0),
+        egui::Align2::LEFT_CENTER,
+        t_disp,
+        egui::FontId::proportional(13.5),
+        TEXT_PRIMARY,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.top() + 32.0),
+        egui::Align2::LEFT_CENTER,
+        s_disp,
+        egui::FontId::proportional(11.5),
+        TEXT_MUTED,
+    );
+
+    resp
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
