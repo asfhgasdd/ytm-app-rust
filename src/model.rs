@@ -183,6 +183,32 @@ pub struct LibraryData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedLyricLine {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrackLyrics {
+    pub video_id: String,
+    pub plain_text: Option<String>,
+    pub synced_lines: Vec<TimedLyricLine>,
+    pub source: Option<String>,
+}
+
+impl TrackLyrics {
+    pub fn is_empty(&self) -> bool {
+        self.synced_lines.is_empty()
+            && self
+                .plain_text
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountInfo {
     pub name: String,
     pub handle: Option<String>,

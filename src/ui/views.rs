@@ -5,15 +5,16 @@ use crate::hotkeys::HotkeyRegistrationReport;
 use crate::images::ImageCache;
 use crate::model::{
     AudioQuality, LibraryData, PlaylistDetail, SearchFilter, SearchResults, Shelf, ShelfItem,
-    ShelfItemKind, Track,
+    ShelfItemKind, Track, TrackLyrics,
 };
 use crate::offline::{format_bytes, OfflineManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
 use crate::ui::theme::{
     accent_color, badge_pill, draw_thumb, paint_blurred_cover_backdrop, render_skeleton_card_grid,
-    render_skeleton_playlist_view, render_skeleton_search_view, render_skeleton_shelves,
-    render_skeleton_track_rows, render_track_row, skeleton_rect, TrackRowAction, AMBER_WARN,
-    BG_CHIP, BG_SURFACE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    render_skeleton_lyrics, render_skeleton_playlist_view, render_skeleton_search_view,
+    render_skeleton_shelves, render_skeleton_track_rows, render_track_row, skeleton_rect,
+    TrackRowAction, AMBER_WARN, BG_CHIP, BG_SURFACE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use egui::{pos2, Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 
@@ -40,6 +41,12 @@ pub enum DownloadsSubTab {
     All,
     Playlists,
     Songs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerOverlayTab {
+    UpNext,
+    Lyrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +121,8 @@ pub enum UiIntent {
     MoveQueue { from: usize, to: usize },
     JumpQueue(usize),
     ClearQueue,
+    SeekTo(f64),
+    RefreshLyrics,
     StartGoogleSignIn,
     CancelGoogleSignIn,
     SignOut,
@@ -178,6 +187,10 @@ pub struct ViewCtx<'a> {
     pub playlist_loading: bool,
     pub playlist_detail: Option<&'a PlaylistDetail>,
     pub settings_subtab: &'a mut SettingsSubTab,
+    pub player_overlay_tab: &'a mut PlayerOverlayTab,
+    pub lyrics_loading: bool,
+    pub current_lyrics: Option<&'a TrackLyrics>,
+    pub playback_pos_secs: f64,
     pub backdrop_total_h: f32,
 }
 
@@ -2587,36 +2600,154 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
 
         ui.add_space(20.0);
 
-        // Right: UP NEXT queue panel (exact desktop YTM active white underline tab header!)
+        // Right: UP NEXT | LYRICS tabbed panel (exact desktop music.youtube.com header!)
         ui.vertical(|ui| {
-            ui.add_space(8.0);
-            let header_row = ui.horizontal(|ui| {
-                let lbl = ui.label(RichText::new("UP NEXT").size(13.5).strong().color(Color32::WHITE));
-                // Crisp 2px white active tab underline beneath "UP NEXT"
-                let r = lbl.rect;
-                ui.painter().line_segment(
-                    [pos2(r.left(), r.bottom() + 6.0), pos2(r.right(), r.bottom() + 6.0)],
-                    Stroke::new(2.0_f32, Color32::WHITE),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !v.queue.is_empty() && ui.small_button("Clear").clicked() {
-                        intents.push(UiIntent::ClearQueue);
-                    }
-                    if ui.checkbox(&mut v.settings.auto_radio, "Autoplay").changed() {
-                        intents.push(UiIntent::SettingsChanged);
-                    }
-                });
-            });
-            let _ = header_row;
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (tab, label, tab_w) in [
+                    (PlayerOverlayTab::UpNext, "UP NEXT", 84.0_f32),
+                    (PlayerOverlayTab::Lyrics, "LYRICS", 76.0_f32),
+                ] {
+                    let active = *v.player_overlay_tab == tab;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 32.0), Sense::click());
+                    let text_col = if active {
+                        Color32::WHITE
+                    } else if resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    ui.painter().text(
+                        pos2(rect.center().x, rect.center().y - 2.0),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(13.5),
+                        text_col,
+                    );
+                    if active {
+                        ui.painter().line_segment(
+                            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+                            Stroke::new(2.0_f32, Color32::WHITE),
+                        );
+                    }
+                    if resp.clicked() {
+                        *v.player_overlay_tab = tab;
+                        if tab == PlayerOverlayTab::Lyrics {
+                            intents.push(UiIntent::RefreshLyrics);
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+
+                if *v.player_overlay_tab == PlayerOverlayTab::UpNext {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !v.queue.is_empty() && ui.small_button("Clear").clicked() {
+                            intents.push(UiIntent::ClearQueue);
+                        }
+                        if ui.checkbox(&mut v.settings.auto_radio, "Autoplay").changed() {
+                            intents.push(UiIntent::SettingsChanged);
+                        }
+                    });
+                }
+            });
             ui.painter().line_segment(
                 [
                     pos2(ui.min_rect().left(), ui.cursor().top()),
                     pos2(ui.max_rect().right(), ui.cursor().top()),
                 ],
-                Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+                Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 44)),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+
+            if *v.player_overlay_tab == PlayerOverlayTab::Lyrics {
+                let Some(track) = v.current_track else {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Play a song to view lyrics").size(15.0).color(TEXT_MUTED));
+                    return;
+                };
+
+                if v.lyrics_loading {
+                    ScrollArea::vertical()
+                        .id_salt("ytm_lyrics_skel_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(8.0);
+                            render_skeleton_lyrics(ui);
+                        });
+                    return;
+                }
+
+                let Some(lyrics) = v.current_lyrics else {
+                    ui.add_space(24.0);
+                    let msg = if v.settings.offline_mode {
+                        "Lyrics are unavailable while offline"
+                    } else {
+                        "Lyrics aren't available for this song"
+                    };
+                    ui.label(RichText::new(msg).size(15.0).color(TEXT_SECONDARY));
+                    return;
+                };
+
+                ScrollArea::vertical()
+                    .id_salt(("ytm_lyrics_scroll", &track.video_id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        if !lyrics.synced_lines.is_empty() {
+                            let pos_ms = (v.playback_pos_secs.max(0.0) * 1000.0) as u64;
+                            let active_idx = lyrics
+                                .synced_lines
+                                .iter()
+                                .rposition(|l| l.start_ms <= pos_ms);
+
+                            for (idx, line) in lyrics.synced_lines.iter().enumerate() {
+                                let is_active = active_idx == Some(idx);
+                                let font_sz = if is_active { 18.0 } else { 15.5 };
+                                let col = if is_active {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(142, 142, 142)
+                                };
+                                let mut rt = RichText::new(&line.text).size(font_sz).color(col);
+                                if is_active {
+                                    rt = rt.strong();
+                                }
+                                let resp = ui.add(
+                                    egui::Label::new(rt).wrap().sense(Sense::click()),
+                                );
+                                if resp.clicked() {
+                                    intents.push(UiIntent::SeekTo(line.start_ms as f64 / 1000.0));
+                                }
+                                ui.add_space(10.0);
+                            }
+                        } else if let Some(ref text) = lyrics.plain_text {
+                            for line in text.lines() {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    ui.add_space(14.0);
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(trimmed)
+                                                .size(15.5)
+                                                .color(Color32::from_rgb(238, 238, 238)),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add_space(5.0);
+                                }
+                            }
+                        }
+
+                        if let Some(ref src) = lyrics.source {
+                            ui.add_space(20.0);
+                            ui.label(RichText::new(src).size(12.5).color(TEXT_MUTED));
+                        }
+                        ui.add_space(24.0);
+                    });
+                return;
+            }
 
             if v.queue.is_empty() {
                 ui.label(RichText::new("Queue is empty").color(TEXT_MUTED));

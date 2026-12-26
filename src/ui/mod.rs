@@ -12,7 +12,7 @@ use crate::hotkeys::{winit_key_to_combo, GlobalHotkeyManager};
 use crate::images::ImageCache;
 use crate::model::{
     format_duration, AccountInfo, LibraryData, PlaylistDetail, RepeatMode, SearchFilter,
-    SearchResults, Shelf, ShelfItemKind, Track,
+    SearchResults, Shelf, ShelfItemKind, Track, TrackLyrics,
 };
 use crate::offline::{OfflineEvent, OfflineManager};
 use crate::popup::{PopupAction, PopupPayload, SongPopupManager};
@@ -27,8 +27,8 @@ use crate::ui::theme::{
 use crate::ui::views::{
     render_downloads, render_explore, render_home, render_library, render_player_overlay,
     render_playlist, render_search, render_settings, sidebar_nav_item, sidebar_playlist_item,
-    ytm_white_pill_btn, DownloadsSubTab, LibrarySubTab, NavTab, PlaylistSort, SettingsSubTab,
-    UiIntent, ViewCtx,
+    ytm_white_pill_btn, DownloadsSubTab, LibrarySubTab, NavTab, PlayerOverlayTab, PlaylistSort,
+    SettingsSubTab, UiIntent, ViewCtx,
 };
 use crate::ytmusic::auth::AuthSession;
 use crate::ytmusic::browser_login::run_interactive_google_login;
@@ -53,6 +53,10 @@ enum AsyncMsg {
     ExploreLoaded(Result<Vec<Shelf>, String>),
     SearchLoaded(Result<SearchResults, String>),
     SearchSuggestionsLoaded(crate::model::SearchSuggestions),
+    LyricsLoaded {
+        video_id: String,
+        result: Result<Option<TrackLyrics>, String>,
+    },
     PlaylistLoaded(Result<PlaylistDetail, String>),
     PlaylistMixLoaded(Result<Vec<Track>, String>),
     PlaylistEdited {
@@ -130,6 +134,9 @@ struct YtmApp {
     active_tab: NavTab,
     sidebar_collapsed: bool,
     player_overlay_open: bool,
+    player_overlay_tab: PlayerOverlayTab,
+    lyrics_loading: bool,
+    lyrics_cache: std::collections::HashMap<String, Option<TrackLyrics>>,
     focus_search_next: bool,
     library_subtab: LibrarySubTab,
     settings_subtab: SettingsSubTab,
@@ -274,6 +281,9 @@ impl YtmApp {
             active_tab: initial_tab,
             sidebar_collapsed: false,
             player_overlay_open: false,
+            player_overlay_tab: PlayerOverlayTab::UpNext,
+            lyrics_loading: false,
+            lyrics_cache: std::collections::HashMap::new(),
             focus_search_next: false,
             library_subtab: LibrarySubTab::Playlists,
             settings_subtab: SettingsSubTab::Account,
@@ -436,6 +446,28 @@ impl YtmApp {
         self.needs_repaint = true;
     }
 
+    fn trigger_load_lyrics_for_current(&mut self) {
+        let Some(vid) = self.current_track.as_ref().map(|t| t.video_id.clone()) else {
+            self.lyrics_loading = false;
+            return;
+        };
+        if self.lyrics_cache.contains_key(&vid) || self.settings.offline_mode {
+            self.lyrics_loading = false;
+            return;
+        }
+        self.lyrics_loading = true;
+        let ytm = self.ytm.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            let result = ytm.get_lyrics(&vid).await;
+            let _ = tx.send(AsyncMsg::LyricsLoaded {
+                video_id: vid,
+                result,
+            });
+        });
+        self.needs_repaint = true;
+    }
+
     fn trigger_load_library(&mut self) {
         if self.settings.offline_mode || !self.ytm.is_logged_in() {
             return;
@@ -516,6 +548,9 @@ impl YtmApp {
         self.pending_seek_after_load = None;
         self.settings.last_track = Some(track.clone());
         self.save_settings();
+        if self.player_overlay_open {
+            self.trigger_load_lyrics_for_current();
+        }
 
         let _ = self.images.get_or_load(
             track.local_thumb_path.as_deref(),
@@ -864,6 +899,19 @@ impl YtmApp {
                     self.search_suggest_loading = false;
                     if sugg.query.eq_ignore_ascii_case(self.search_input.trim()) {
                         self.search_suggestions = sugg;
+                    }
+                }
+                AsyncMsg::LyricsLoaded { video_id, result } => {
+                    if self.current_track.as_ref().map(|t| t.video_id.as_str())
+                        == Some(video_id.as_str())
+                    {
+                        self.lyrics_loading = false;
+                    }
+                    if let Ok(opt_lyrics) = result {
+                        if self.lyrics_cache.len() >= 32 {
+                            self.lyrics_cache.clear();
+                        }
+                        self.lyrics_cache.insert(video_id, opt_lyrics);
                     }
                 }
                 AsyncMsg::PlaylistLoaded(res) => {
@@ -1496,6 +1544,13 @@ impl YtmApp {
                     self.queue.clear();
                     self.queue_index = None;
                 }
+                UiIntent::SeekTo(target) => {
+                    self.seek_or_restart_at(target);
+                    self.sync_discord_presence();
+                }
+                UiIntent::RefreshLyrics => {
+                    self.trigger_load_lyrics_for_current();
+                }
                 UiIntent::StartGoogleSignIn => {
                     if self.auth_busy {
                         continue;
@@ -2064,6 +2119,9 @@ impl YtmApp {
                                             .clicked()
                                         {
                                             self.player_overlay_open = !self.player_overlay_open;
+                                            if self.player_overlay_open {
+                                                intents.push(UiIntent::RefreshLyrics);
+                                            }
                                         }
                                         ui.add_space(10.0);
 
@@ -2085,6 +2143,9 @@ impl YtmApp {
                                                 );
                                                 if t_resp.clicked() {
                                                     self.player_overlay_open = !self.player_overlay_open;
+                                                    if self.player_overlay_open {
+                                                        intents.push(UiIntent::RefreshLyrics);
+                                                    }
                                                 }
                                                 let mut sub = track.artist_display();
                                                 if let Some(ref alb) = track.album {
@@ -2166,6 +2227,9 @@ impl YtmApp {
                                     .clicked()
                                     {
                                         self.player_overlay_open = !self.player_overlay_open;
+                                        if self.player_overlay_open {
+                                            intents.push(UiIntent::RefreshLyrics);
+                                        }
                                     }
 
                                     if icon_button(
@@ -2546,6 +2610,12 @@ impl YtmApp {
                         }
                     }
 
+                    let current_lyrics = self
+                        .current_track
+                        .as_ref()
+                        .and_then(|t| self.lyrics_cache.get(&t.video_id))
+                        .and_then(|opt| opt.as_ref());
+                    let playback_pos_secs = self.audio.position_secs();
                     let mut vctx = ViewCtx {
                         settings: &mut self.settings,
                         offline: &self.offline,
@@ -2594,6 +2664,10 @@ impl YtmApp {
                         playlist_loading: self.playlist_loading,
                         playlist_detail: self.playlist_detail.as_ref(),
                         settings_subtab: &mut self.settings_subtab,
+                        player_overlay_tab: &mut self.player_overlay_tab,
+                        lyrics_loading: self.lyrics_loading,
+                        current_lyrics,
+                        playback_pos_secs,
                         backdrop_total_h,
                     };
 
@@ -3270,6 +3344,7 @@ impl ApplicationHandler for YtmApp {
             || self.playlist_loading
             || self.auth_busy
             || self.loading_track
+            || (self.player_overlay_open && self.lyrics_loading)
             || (self.search_dropdown_open && self.search_suggest_loading);
 
         if self.window_visible {

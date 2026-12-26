@@ -4,7 +4,7 @@ pub mod parser;
 
 use crate::model::{
     AccountInfo, AudioQuality, LibraryData, PlaylistDetail, ResolvedStream, SearchFilter,
-    SearchResults, Shelf, Track,
+    SearchResults, Shelf, Track, TrackLyrics,
 };
 use auth::{AuthSession, YTM_ORIGIN};
 use parking_lot::RwLock;
@@ -357,6 +357,35 @@ impl YtMusicClient {
             )
             .await?;
         Ok(parser::parse_next_queue(&json))
+    }
+
+    /// Fetch official YouTube Music lyrics for a track (same `next` -> `MPLYt_...` -> `browse`
+    /// flow used by desktop `music.youtube.com`). Returns `Ok(None)` if the song has no lyrics.
+    pub async fn get_lyrics(&self, video_id: &str) -> Result<Option<TrackLyrics>, String> {
+        if video_id.is_empty() || video_id.starts_with("local_") {
+            return Ok(None);
+        }
+        let next_json = self
+            .post_web_remix(
+                "next",
+                json!({
+                    "videoId": video_id,
+                    "isAudioOnly": true,
+                    "enablePersistentPlaylistPanel": true,
+                    "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+                }),
+            )
+            .await?;
+
+        let Some(browse_id) = parser::parse_lyrics_browse_id(&next_json) else {
+            return Ok(None);
+        };
+
+        let browse_json = self
+            .post_web_remix("browse", json!({ "browseId": browse_id }))
+            .await?;
+
+        Ok(parser::parse_lyrics_response(video_id, &browse_json))
     }
 
     /// Verify credentials and return active YouTube Music account profile.
@@ -937,6 +966,14 @@ mod tests {
             .block_on(client.get_radio_queue(&search.tracks[0].video_id))
             .expect("radio queue should succeed");
         assert!(!radio.is_empty(), "expected non-empty radio queue");
+
+        let lyrics = rt
+            .block_on(client.get_lyrics(&search.tracks[0].video_id))
+            .expect("get_lyrics should succeed");
+        assert!(
+            lyrics.is_some(),
+            "expected official YouTube Music lyrics for Daft Punk - Instant Crush"
+        );
     }
 
     #[test]

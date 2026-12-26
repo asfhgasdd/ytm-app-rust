@@ -311,6 +311,29 @@ pub fn render_skeleton_search_view(ui: &mut Ui, compact: bool) {
     render_skeleton_track_rows(ui, 7, compact);
 }
 
+/// Skeleton lyrics lines matching YouTube Music LYRICS tab while fetching.
+pub fn render_skeleton_lyrics(ui: &mut Ui) {
+    let widths = [
+        240.0_f32, 310.0, 270.0, 200.0, // stanza 1
+        0.0,
+        290.0, 230.0, 330.0, 190.0, // stanza 2
+        0.0,
+        260.0, 300.0, 215.0, // stanza 3
+        0.0,
+        130.0, // source footer
+    ];
+    let avail = ui.available_width().max(180.0);
+    for (i, w) in widths.into_iter().enumerate() {
+        if w <= 0.0 {
+            ui.add_space(18.0);
+        } else {
+            let p = i as f32 * 0.14;
+            skeleton_rect(ui, Vec2::new(w.min(avail - 16.0), 15.0), 6, p);
+            ui.add_space(10.0);
+        }
+    }
+}
+
 /// Draw crisp square album artwork with optional hover play-circle overlay (shimmer skeleton while loading).
 pub fn draw_thumb(
     ui: &mut Ui,

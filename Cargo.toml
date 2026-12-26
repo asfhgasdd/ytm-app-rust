@@ -1,6 +1,6 @@
 [package]
 name = "ytm-rust"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Ultra-lightweight, zero-VRAM, 100% pure-Rust YouTube Music desktop player with offline downloads, custom notifications, login, and customizable global keybinds"
 

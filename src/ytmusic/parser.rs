@@ -1,6 +1,6 @@
 use crate::model::{
     parse_duration_text, AccountInfo, PlaylistDetail, SearchResults, Shelf, ShelfItem,
-    ShelfItemKind, Track,
+    ShelfItemKind, TimedLyricLine, Track, TrackLyrics,
 };
 use serde_json::Value;
 
@@ -1099,4 +1099,197 @@ fn is_noise_label(s: &str) -> bool {
         s.to_ascii_lowercase().as_str(),
         "song" | "video" | "album" | "ep" | "single" | "playlist" | "artist" | "podcast" | "episode"
     )
+}
+
+/// Extract the `MPLYt_...` lyrics browseId from a YouTube Music `next` response.
+pub fn parse_lyrics_browse_id(root: &Value) -> Option<String> {
+    let tabs = root
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(|v| v.as_array())?;
+
+    for tab in tabs {
+        let Some(tr) = tab.get("tabRenderer") else {
+            continue;
+        };
+        if tr.get("unselectable").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let endpoint = tr.pointer("/endpoint/browseEndpoint");
+        let browse_id = endpoint
+            .and_then(|e| e.get("browseId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let page_type = endpoint
+            .and_then(|e| {
+                e.pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            })
+            .and_then(|v| v.as_str());
+        let title = tr.get("title").and_then(|v| v.as_str()).unwrap_or("");
+
+        if let Some(bid) = browse_id {
+            if bid.starts_with("MPLYt")
+                || page_type == Some("MUSIC_PAGE_TYPE_TRACK_LYRICS")
+                || title.eq_ignore_ascii_case("lyrics")
+            {
+                return Some(bid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse YouTube Music `browse` lyrics response (both synced timed lyrics and standard desktop plain lyrics).
+pub fn parse_lyrics_response(video_id: &str, root: &Value) -> Option<TrackLyrics> {
+    let mut synced_lines = Vec::new();
+    let mut plain_text: Option<String> = None;
+    let mut source: Option<String> = None;
+
+    collect_lyrics_nodes(root, &mut synced_lines, &mut plain_text, &mut source);
+
+    let out = TrackLyrics {
+        video_id: video_id.to_string(),
+        plain_text: plain_text.map(|s| s.replace("\r\n", "\n").trim().to_string()),
+        synced_lines,
+        source: source.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    };
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn collect_lyrics_nodes(
+    node: &Value,
+    synced: &mut Vec<TimedLyricLine>,
+    plain: &mut Option<String>,
+    source: &mut Option<String>,
+) {
+    match node {
+        Value::Object(map) => {
+            // 1. Standard desktop music.youtube.com plain lyrics (`musicDescriptionShelfRenderer`)
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                if plain.is_none() {
+                    if let Some(desc) = shelf.get("description") {
+                        let txt = extract_runs_text(desc);
+                        if !txt.trim().is_empty() {
+                            *plain = Some(txt);
+                        }
+                    }
+                }
+                if source.is_none() {
+                    if let Some(footer) = shelf.get("footer") {
+                        let src = extract_runs_text(footer);
+                        if !src.trim().is_empty() {
+                            *source = Some(src);
+                        }
+                    }
+                }
+            }
+
+            // 2. Timed / synced lyrics (`timedLyricsData` array)
+            if synced.is_empty() {
+                if let Some(arr) = map.get("timedLyricsData").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let line_txt = item
+                            .get("lyricLine")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        let start_ms = item
+                            .pointer("/cueRange/startTimeMilliseconds")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                            });
+                        let end_ms = item
+                            .pointer("/cueRange/endTimeMilliseconds")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                            })
+                            .unwrap_or(0);
+                        if let Some(st) = start_ms {
+                            if !line_txt.trim().is_empty() {
+                                synced.push(TimedLyricLine {
+                                    start_ms: st,
+                                    end_ms,
+                                    text: line_txt,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional sourceMessage on timedLyricsModel
+            if source.is_none() {
+                if let Some(sm) = map.get("sourceMessage").and_then(|v| v.as_str()) {
+                    if !sm.trim().is_empty() {
+                        *source = Some(sm.to_string());
+                    }
+                }
+            }
+
+            for v in map.values() {
+                collect_lyrics_nodes(v, synced, plain, source);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_lyrics_nodes(v, synced, plain, source);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_plain_and_synced_ytm_lyrics() {
+        let next = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                { "tabRenderer": { "title": "Up next" } },
+                                {
+                                    "tabRenderer": {
+                                        "title": "Lyrics",
+                                        "endpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "MPLYt_test123"
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(parse_lyrics_browse_id(&next).as_deref(), Some("MPLYt_test123"));
+
+        let browse = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "musicDescriptionShelfRenderer": {
+                            "description": { "runs": [{ "text": "Line 1\nLine 2\n\nChorus" }] },
+                            "footer": { "runs": [{ "text": "Source: Musixmatch" }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let parsed = parse_lyrics_response("vid1", &browse).unwrap();
+        assert_eq!(parsed.plain_text.as_deref(), Some("Line 1\nLine 2\n\nChorus"));
+        assert_eq!(parsed.source.as_deref(), Some("Source: Musixmatch"));
+    }
 }
