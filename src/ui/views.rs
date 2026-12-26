@@ -10,9 +10,10 @@ use crate::model::{
 use crate::offline::{format_bytes, OfflineManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
 use crate::ui::theme::{
-    accent_color, badge_pill, draw_thumb, paint_blurred_cover_backdrop, render_track_row,
-    TrackRowAction, AMBER_WARN, BG_CHIP, BG_SURFACE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    accent_color, badge_pill, draw_thumb, paint_blurred_cover_backdrop, render_skeleton_card_grid,
+    render_skeleton_playlist_view, render_skeleton_search_view, render_skeleton_shelves,
+    render_skeleton_track_rows, render_track_row, skeleton_rect, TrackRowAction, AMBER_WARN,
+    BG_CHIP, BG_SURFACE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::{pos2, Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 
@@ -460,9 +461,8 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
     ui.add_space(20.0);
 
     if v.home_loading && v.home_shelves.is_empty() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            render_skeleton_shelves(ui, 3);
         });
         return;
     }
@@ -512,9 +512,8 @@ pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
     ui.add_space(16.0);
 
     if v.explore_loading && v.explore_shelves.is_empty() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            render_skeleton_shelves(ui, 3);
         });
         return;
     }
@@ -560,9 +559,8 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
     ui.add_space(16.0);
 
     if v.search_loading {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Searching...").color(TEXT_SECONDARY));
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            render_skeleton_search_view(ui, v.settings.compact_mode);
         });
         return;
     }
@@ -797,8 +795,8 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
             ui.add_space(18.0);
             if v.auth_busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Waiting for Google sign-in...").color(TEXT_SECONDARY));
+                    skeleton_rect(ui, Vec2::new(156.0, 14.0), 7, 0.0);
+                    ui.add_space(10.0);
                     if ytm_outline_pill_btn(ui, "Cancel").clicked() {
                         intents.push(UiIntent::CancelGoogleSignIn);
                     }
@@ -833,9 +831,11 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
     ui.add_space(18.0);
 
     if v.library_loading {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Loading library...").color(TEXT_SECONDARY));
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match *v.library_subtab {
+            LibrarySubTab::Playlists => render_skeleton_card_grid(ui, 10),
+            LibrarySubTab::Liked | LibrarySubTab::History => {
+                render_skeleton_track_rows(ui, 10, v.settings.compact_mode);
+            }
         });
         return;
     }
@@ -1273,10 +1273,7 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
 pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
     let accent = accent_color(v.settings.accent);
     if v.playlist_loading {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Loading...").color(TEXT_SECONDARY));
-        });
+        render_skeleton_playlist_view(ui, v.settings.compact_mode);
         return;
     }
 
@@ -2801,12 +2798,7 @@ pub fn render_settings(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
 
                         if v.auth_busy {
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("Complete sign-in in the Google window...")
-                                        .size(13.5)
-                                        .color(TEXT_PRIMARY),
-                                );
+                                skeleton_rect(ui, Vec2::new(180.0, 14.0), 7, 0.0);
                                 ui.add_space(10.0);
                                 if ytm_outline_pill_btn(ui, "Cancel").clicked() {
                                     intents.push(UiIntent::CancelGoogleSignIn);

@@ -21,8 +21,8 @@ use crate::tray::{TrayEvent, TrayManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, Icon};
 use crate::ui::theme::{
     accent_color, apply_accent_visuals, configure_egui, draw_thumb, paint_blurred_cover_backdrop,
-    BG_CANVAS, BG_PLAYER, BG_SEARCH, BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, GREEN_OFFLINE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    skeleton_circle, skeleton_rect, skeleton_shimmer_color, BG_CANVAS, BG_PLAYER, BG_SEARCH,
+    BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::views::{
     render_downloads, render_explore, render_home, render_library, render_player_overlay,
@@ -147,6 +147,7 @@ struct YtmApp {
     search_suggestions: crate::model::SearchSuggestions,
     last_suggest_query: String,
     pending_suggest: Option<(String, Instant)>,
+    search_suggest_loading: bool,
     library_loading: bool,
     library_data: LibraryData,
     playlist_loading: bool,
@@ -290,6 +291,7 @@ impl YtmApp {
             search_suggestions: crate::model::SearchSuggestions::default(),
             last_suggest_query: String::new(),
             pending_suggest: None,
+            search_suggest_loading: false,
             library_loading: false,
             library_data: LibraryData::default(),
             playlist_loading: false,
@@ -815,12 +817,18 @@ impl YtmApp {
                     && !query.eq_ignore_ascii_case(&self.last_suggest_query)
                 {
                     self.last_suggest_query = query.clone();
+                    self.search_suggest_loading = true;
                     let ytm = self.ytm.clone();
                     let tx = self.async_tx.clone();
                     self.rt.spawn(async move {
-                        if let Ok(sugg) = ytm.get_search_suggestions(&query).await {
-                            let _ = tx.send(AsyncMsg::SearchSuggestionsLoaded(sugg));
-                        }
+                        let sugg = ytm
+                            .get_search_suggestions(&query)
+                            .await
+                            .unwrap_or_else(|_| crate::model::SearchSuggestions {
+                                query: query.clone(),
+                                ..Default::default()
+                            });
+                        let _ = tx.send(AsyncMsg::SearchSuggestionsLoaded(sugg));
                     });
                 }
             }
@@ -853,6 +861,7 @@ impl YtmApp {
                     }
                 }
                 AsyncMsg::SearchSuggestionsLoaded(sugg) => {
+                    self.search_suggest_loading = false;
                     if sugg.query.eq_ignore_ascii_case(self.search_input.trim()) {
                         self.search_suggestions = sugg;
                     }
@@ -1821,6 +1830,7 @@ impl YtmApp {
                                             self.search_suggestions = Default::default();
                                             self.last_suggest_query.clear();
                                             self.pending_suggest = None;
+                                            self.search_suggest_loading = false;
                                         } else if !self.settings.offline_mode {
                                             self.pending_suggest = Some((trimmed, Instant::now()));
                                         }
@@ -1867,7 +1877,7 @@ impl YtmApp {
                                     intents.push(UiIntent::GoToSettingsSubTab(SettingsSubTab::Account));
                                 }
                             } else if self.auth_busy {
-                                ui.spinner();
+                                skeleton_circle(ui, 30.0, 0.0);
                             } else if ytm_white_pill_btn(ui, "Sign in").clicked() {
                                 intents.push(UiIntent::StartGoogleSignIn);
                             }
@@ -2019,7 +2029,7 @@ impl YtmApp {
 
                                     ui.add_space(8.0);
                                     if self.loading_track {
-                                        ui.spinner();
+                                        skeleton_rect(ui, Vec2::new(66.0, 12.0), 6, 0.0);
                                     } else {
                                         ui.label(
                                             RichText::new(format!(
@@ -2304,7 +2314,22 @@ impl YtmApp {
                         Color32::from_rgb(68, 68, 68),
                     );
                     let played_w = panel_rect.width() * frac;
-                    if played_w > 0.5 {
+                    if self.loading_track {
+                        // Smooth traveling shimmer bar along the top edge while loading a track
+                        let t = ctx.input(|i| i.time) as f32;
+                        let seg_w = (panel_rect.width() * 0.24).max(120.0);
+                        let travel = panel_rect.width() + seg_w;
+                        let x0 = panel_rect.left() - seg_w + ((t * 420.0) % travel);
+                        let x1 = (x0 + seg_w).min(panel_rect.right());
+                        let x0_c = x0.max(panel_rect.left());
+                        if x1 > x0_c {
+                            p.rect_filled(
+                                Rect::from_min_max(pos2(x0_c, bar_y), pos2(x1, bar_y + bar_h)),
+                                CornerRadius::ZERO,
+                                skeleton_shimmer_color(ctx, 0.0),
+                            );
+                        }
+                    } else if played_w > 0.5 {
                         p.rect_filled(
                             Rect::from_min_size(pos2(panel_rect.left(), bar_y), vec2(played_w, bar_h)),
                             CornerRadius::ZERO,
@@ -2426,6 +2451,24 @@ impl YtmApp {
                                     self.library_subtab = LibrarySubTab::Liked;
                                     if self.library_data.liked_tracks.is_empty() && !self.library_loading {
                                         intents.push(UiIntent::RefreshLibrary);
+                                    }
+                                }
+
+                                if self.library_loading && self.library_data.playlists.is_empty() {
+                                    for i in 0..6 {
+                                        let p = i as f32 * 0.16;
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(12.0);
+                                            ui.vertical(|ui| {
+                                                let w1 = 96.0 + ((i * 23) % 44) as f32;
+                                                let w2 = 54.0 + ((i * 13) % 26) as f32;
+                                                skeleton_rect(ui, Vec2::new(w1, 12.0), 5, p);
+                                                ui.add_space(5.0);
+                                                skeleton_rect(ui, Vec2::new(w2, 9.0), 4, p + 0.08);
+                                            });
+                                        });
+                                        ui.add_space(6.0);
                                     }
                                 }
 
@@ -2603,9 +2646,12 @@ impl YtmApp {
                         self.search_suggestions.items.iter().take(4).cloned().collect()
                     };
 
+                    let suggest_busy = !typed_lower.is_empty()
+                        && (self.search_suggest_loading || self.pending_suggest.is_some());
                     let has_any = !matching_recent.is_empty()
                         || !live_queries.is_empty()
-                        || !live_items.is_empty();
+                        || !live_items.is_empty()
+                        || suggest_busy;
 
                     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.search_dropdown_open = false;
@@ -2623,6 +2669,24 @@ impl YtmApp {
                                     .inner_margin(Margin::symmetric(8, 8))
                                     .show(ui, |ui| {
                                         ui.set_width((drop_w - 16.0).max(280.0));
+
+                                        if suggest_busy
+                                            && matching_recent.is_empty()
+                                            && live_queries.is_empty()
+                                            && live_items.is_empty()
+                                        {
+                                            for i in 0..4 {
+                                                let p = i as f32 * 0.16;
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(10.0);
+                                                    skeleton_circle(ui, 16.0, p);
+                                                    ui.add_space(10.0);
+                                                    let w = 130.0 + ((i * 47) % 120) as f32;
+                                                    skeleton_rect(ui, Vec2::new(w, 12.0), 5, p + 0.08);
+                                                });
+                                                ui.add_space(12.0);
+                                            }
+                                        }
 
                                         // Recent searches (with delete trash icon)
                                         for rec in &matching_recent {
@@ -3199,21 +3263,22 @@ impl ApplicationHandler for YtmApp {
         let is_playing = self.audio.is_playing();
         let recently_interacting = self.last_interaction.elapsed() < Duration::from_millis(350);
         let has_pending_suggest = self.pending_suggest.is_some();
-        let has_spinner = self.home_loading
+        let has_skeleton = self.home_loading
             || self.explore_loading
             || self.search_loading
             || self.library_loading
             || self.playlist_loading
             || self.auth_busy
-            || self.loading_track;
+            || self.loading_track
+            || (self.search_dropdown_open && self.search_suggest_loading);
 
         if self.window_visible {
             let egui_due = self
                 .next_egui_repaint
                 .map(|t| Instant::now() >= t)
                 .unwrap_or(false);
-            let interval = if has_spinner {
-                Duration::from_millis(50)
+            let interval = if has_skeleton {
+                Duration::from_millis(33)
             } else if is_playing {
                 Duration::from_millis(250)
             } else {
@@ -3222,7 +3287,7 @@ impl ApplicationHandler for YtmApp {
 
             if self.needs_repaint
                 || egui_due
-                || ((is_playing || has_spinner) && self.last_render.elapsed() >= interval)
+                || ((is_playing || has_skeleton) && self.last_render.elapsed() >= interval)
             {
                 if let Some(ref win) = self.window {
                     win.request_redraw();

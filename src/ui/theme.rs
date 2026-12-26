@@ -111,13 +111,213 @@ pub fn paint_blurred_cover_backdrop(
     );
 }
 
-/// Draw crisp square album artwork with optional hover play-circle overlay (exact YTM style).
+/// Smooth wave-shimmer gray for YouTube Music-style skeleton loading placeholders.
+pub fn skeleton_shimmer_color(ctx: &egui::Context, phase: f32) -> Color32 {
+    let t = ctx.input(|i| i.time) as f32;
+    let wave = ((t * 4.0 - phase).sin() * 0.5 + 0.5).powf(1.3);
+    let v = (24.0 + wave * 20.0).round() as u8;
+    Color32::from_rgb(v, v, v)
+}
+
+/// Rounded rectangular skeleton block with smooth shimmer animation.
+pub fn skeleton_rect(ui: &mut Ui, size: Vec2, rounding: u8, phase: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let col = skeleton_shimmer_color(ui.ctx(), phase);
+    ui.painter().rect_filled(rect, CornerRadius::same(rounding), col);
+    rect
+}
+
+/// Circular skeleton placeholder with smooth shimmer animation.
+pub fn skeleton_circle(ui: &mut Ui, diameter: f32, phase: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+    let col = skeleton_shimmer_color(ui.ctx(), phase);
+    ui.painter().circle_filled(rect.center(), diameter * 0.5, col);
+    rect
+}
+
+/// Skeleton shelves matching YouTube Music Home & Explore carousels.
+pub fn render_skeleton_shelves(ui: &mut Ui, shelf_count: usize) {
+    let avail_w = ui.available_width();
+    let card_w = 166.0_f32;
+    let cols = ((avail_w + 16.0) / (card_w + 16.0)).floor().max(2.0).min(8.0) as usize;
+    for s in 0..shelf_count {
+        let base_phase = s as f32 * 0.45;
+        let title_w = if s % 2 == 0 { 196.0 } else { 154.0 };
+        skeleton_rect(ui, Vec2::new(title_w, 22.0), 6, base_phase);
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for c in 0..cols {
+                let p = base_phase + c as f32 * 0.16;
+                ui.vertical(|ui| {
+                    ui.set_width(card_w);
+                    skeleton_rect(ui, Vec2::splat(card_w), 12, p);
+                    ui.add_space(8.0);
+                    let w1 = 110.0 + ((c * 29 + s * 17) % 44) as f32;
+                    let w2 = 76.0 + ((c * 19 + s * 11) % 36) as f32;
+                    skeleton_rect(ui, Vec2::new(w1, 13.0), 5, p + 0.08);
+                    ui.add_space(6.0);
+                    skeleton_rect(ui, Vec2::new(w2, 11.0), 5, p + 0.14);
+                });
+            }
+        });
+        ui.add_space(28.0);
+    }
+}
+
+/// Skeleton track list rows matching YouTube Music Songs / Playlist / Search rows.
+pub fn render_skeleton_track_rows(ui: &mut Ui, count: usize, compact: bool) {
+    let art_sz = if compact { 36.0 } else { 42.0 };
+    for i in 0..count {
+        let p = i as f32 * 0.14;
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    skeleton_rect(ui, Vec2::splat(art_sz), 8, p);
+                    ui.add_space(8.0);
+                    let w1 = 140.0 + ((i * 53) % 130) as f32;
+                    let w2 = 95.0 + ((i * 37) % 90) as f32;
+                    ui.vertical(|ui| {
+                        ui.add_space(3.0);
+                        skeleton_rect(ui, Vec2::new(w1, 13.0), 5, p + 0.06);
+                        ui.add_space(7.0);
+                        skeleton_rect(ui, Vec2::new(w2, 11.0), 5, p + 0.12);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        skeleton_rect(ui, Vec2::new(34.0, 11.0), 5, p + 0.18);
+                    });
+                });
+            });
+    }
+}
+
+/// Skeleton wrapped grid matching Library Playlists.
+pub fn render_skeleton_card_grid(ui: &mut Ui, count: usize) {
+    let card_w = 160.0_f32;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(16.0, 20.0);
+        for i in 0..count {
+            let p = i as f32 * 0.12;
+            ui.vertical(|ui| {
+                ui.set_width(card_w);
+                skeleton_rect(ui, Vec2::splat(card_w), 12, p);
+                ui.add_space(8.0);
+                let w1 = 96.0 + ((i * 31) % 48) as f32;
+                let w2 = 70.0 + ((i * 19) % 34) as f32;
+                skeleton_rect(ui, Vec2::new(w1, 13.0), 5, p + 0.06);
+                ui.add_space(6.0);
+                skeleton_rect(ui, Vec2::new(w2, 11.0), 5, p + 0.12);
+            });
+        }
+    });
+}
+
+/// Skeleton two-column layout matching desktop YouTube Music Playlist/Album view.
+pub fn render_skeleton_playlist_view(ui: &mut Ui, compact: bool) {
+    let avail_w = ui.available_width();
+    let left_col_w = (avail_w * 0.33).clamp(280.0, 380.0);
+    let art_sz = (left_col_w - 64.0).clamp(210.0, 268.0);
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_col_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space(28.0);
+                skeleton_rect(ui, Vec2::splat(art_sz), 14, 0.0);
+                ui.add_space(20.0);
+                skeleton_rect(ui, Vec2::new(168.0, 24.0), 7, 0.12);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(((left_col_w - 114.0) * 0.5).max(0.0));
+                    skeleton_circle(ui, 20.0, 0.20);
+                    ui.add_space(6.0);
+                    skeleton_rect(ui, Vec2::new(82.0, 13.0), 5, 0.24);
+                });
+                ui.add_space(10.0);
+                skeleton_rect(ui, Vec2::new(146.0, 12.0), 5, 0.28);
+                ui.add_space(6.0);
+                skeleton_rect(ui, Vec2::new(112.0, 12.0), 5, 0.32);
+                ui.add_space(24.0);
+
+                // Exact 5 circular action button skeletons (44, 44, 60, 44, 44)
+                let total_btn_w = 44.0 + 12.0 + 44.0 + 14.0 + 60.0 + 14.0 + 44.0 + 12.0 + 44.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_col_w.max(total_btn_w), 60.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(((left_col_w - total_btn_w) * 0.5).max(0.0));
+                        skeleton_circle(ui, 44.0, 0.36);
+                        ui.add_space(12.0);
+                        skeleton_circle(ui, 44.0, 0.42);
+                        ui.add_space(14.0);
+                        skeleton_circle(ui, 60.0, 0.48);
+                        ui.add_space(14.0);
+                        skeleton_circle(ui, 44.0, 0.54);
+                        ui.add_space(12.0);
+                        skeleton_circle(ui, 44.0, 0.60);
+                    },
+                );
+            },
+        );
+
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.add_space(14.0);
+            skeleton_rect(ui, Vec2::new(66.0, 16.0), 5, 0.16);
+            ui.add_space(12.0);
+            render_skeleton_track_rows(ui, 10, compact);
+        });
+    });
+}
+
+/// Skeleton layout matching YouTube Music Search results (Top result card + Songs rows).
+pub fn render_skeleton_search_view(ui: &mut Ui, compact: bool) {
+    skeleton_rect(ui, Vec2::new(104.0, 18.0), 5, 0.0);
+    ui.add_space(10.0);
+    let card_w = ui.available_width().min(720.0);
+    Frame::new()
+        .fill(Color32::from_rgb(18, 18, 18))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new((card_w - 32.0).max(200.0), 64.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    skeleton_rect(ui, Vec2::splat(64.0), 8, 0.08);
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        skeleton_rect(ui, Vec2::new(180.0, 16.0), 5, 0.14);
+                        ui.add_space(8.0);
+                        skeleton_rect(ui, Vec2::new(130.0, 12.0), 5, 0.20);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        skeleton_rect(ui, Vec2::new(82.0, 32.0), 16, 0.28);
+                        ui.add_space(8.0);
+                        skeleton_rect(ui, Vec2::new(72.0, 32.0), 16, 0.24);
+                    });
+                },
+            );
+        });
+
+    ui.add_space(22.0);
+    skeleton_rect(ui, Vec2::new(72.0, 18.0), 5, 0.26);
+    ui.add_space(8.0);
+    render_skeleton_track_rows(ui, 7, compact);
+}
+
+/// Draw crisp square album artwork with optional hover play-circle overlay (shimmer skeleton while loading).
 pub fn draw_thumb(
     ui: &mut Ui,
     tex: Option<&TextureHandle>,
     size: Vec2,
     rounding: u8,
-    accent: Color32,
+    _accent: Color32,
     show_hover_play: bool,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -132,28 +332,9 @@ pub fn draw_thumb(
         );
         painter.add(shape);
     } else {
-        painter.rect_filled(rect, cr, Color32::from_rgb(28, 28, 28));
-        let c = rect.center();
-        let w = (size.x * 0.075).max(2.5);
-        let h1 = size.y * 0.24;
-        let h2 = size.y * 0.40;
-        let h3 = size.y * 0.20;
-        let col = Color32::from_rgb(90, 90, 90);
-        painter.rect_filled(
-            Rect::from_center_size(pos2(c.x - w * 1.8, c.y + (h2 - h1) * 0.5), Vec2::new(w, h1)),
-            CornerRadius::same(1),
-            col,
-        );
-        painter.rect_filled(
-            Rect::from_center_size(c, Vec2::new(w, h2)),
-            CornerRadius::same(1),
-            accent,
-        );
-        painter.rect_filled(
-            Rect::from_center_size(pos2(c.x + w * 1.8, c.y + (h2 - h3) * 0.5), Vec2::new(w, h3)),
-            CornerRadius::same(1),
-            col,
-        );
+        let phase = (rect.left() + rect.top()) * 0.003;
+        let col = skeleton_shimmer_color(ui.ctx(), phase);
+        painter.rect_filled(rect, cr, col);
     }
 
     if show_hover_play && resp.hovered() {
