@@ -2222,26 +2222,65 @@ impl YtmApp {
                                         bar_actions.push(KeybindAction::MuteToggle);
                                     }
 
-                                    let mut vol_pct = if self.settings.muted {
+                                    let cur_vol = if self.settings.muted {
                                         0.0
                                     } else {
-                                        self.settings.volume * 100.0
+                                        self.settings.volume.clamp(0.0, 1.0)
                                     };
-                                    ui.spacing_mut().slider_width = 76.0;
-                                    ui.visuals_mut().selection.bg_fill = Color32::WHITE;
-                                    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(90, 90, 90);
-                                    ui.visuals_mut().widgets.hovered.bg_fill = Color32::WHITE;
-                                    ui.visuals_mut().widgets.active.bg_fill = Color32::WHITE;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut vol_pct, 0.0..=100.0)
-                                                .show_value(false)
-                                                .trailing_fill(true),
-                                        )
-                                        .changed()
-                                    {
-                                        self.settings.volume = (vol_pct / 100.0).clamp(0.0, 1.0);
-                                        self.settings.muted = vol_pct <= 0.1;
+                                    let (srect, sresp) = ui.allocate_exact_size(
+                                        Vec2::new(88.0, 24.0),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    let pad = 6.0_f32;
+                                    let track_l = srect.left() + pad;
+                                    let track_r = srect.right() - pad;
+                                    let track_w = (track_r - track_l).max(1.0);
+                                    let cy = srect.center().y;
+
+                                    let mut new_vol: Option<f32> = None;
+                                    if sresp.clicked() || sresp.dragged() {
+                                        if let Some(pos) = sresp.interact_pointer_pos() {
+                                            new_vol = Some(((pos.x - track_l) / track_w).clamp(0.0, 1.0));
+                                        }
+                                    } else if sresp.hovered() {
+                                        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                                        if scroll_y.abs() > 0.5 {
+                                            let step = if scroll_y > 0.0 { 0.05 } else { -0.05 };
+                                            new_vol = Some((cur_vol + step).clamp(0.0, 1.0));
+                                        }
+                                    }
+
+                                    let disp_vol = new_vol.unwrap_or(cur_vol);
+                                    let knob_x = track_l + track_w * disp_vol;
+                                    let track_h = 3.0_f32;
+                                    let p = ui.painter();
+                                    // Inactive track behind
+                                    p.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(track_l, cy - track_h * 0.5),
+                                            egui::pos2(track_r, cy + track_h * 0.5),
+                                        ),
+                                        CornerRadius::same(2),
+                                        Color32::from_rgb(96, 96, 96),
+                                    );
+                                    // Active white fill strictly ending at the knob center (never past the circle!)
+                                    if knob_x > track_l + 0.5 {
+                                        p.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(track_l, cy - track_h * 0.5),
+                                                egui::pos2(knob_x, cy + track_h * 0.5),
+                                            ),
+                                            CornerRadius::same(2),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    // Crisp solid white YTM knob circle painted cleanly on top
+                                    let knob_r = if sresp.hovered() || sresp.dragged() { 6.5 } else { 5.5 };
+                                    p.circle_filled(egui::pos2(knob_x, cy), knob_r, Color32::WHITE);
+
+                                    if let Some(v) = new_vol {
+                                        self.settings.volume = v;
+                                        self.settings.muted = v <= 0.001;
                                         self.audio.set_volume(self.settings.volume);
                                         self.audio.set_muted(self.settings.muted);
                                         intents.push(UiIntent::SettingsChanged);
