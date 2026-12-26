@@ -226,11 +226,20 @@ fn render_ytm_shelf_item(
     intents: &mut Vec<UiIntent>,
 ) {
     let art_size = 168.0;
+    let card_size = Vec2::new(art_size, art_size + 52.0);
+    // Viewport visibility culling: skip loading/decoding/painting cards scrolled outside the viewport
+    // (with 220px lookahead margin so scrolling in is instant and off-screen cards never thrash cache!)
+    let expected_rect = egui::Rect::from_min_size(ui.cursor().min, card_size);
+    if !ui.clip_rect().expand(220.0).intersects(expected_rect) {
+        ui.allocate_exact_size(card_size, Sense::hover());
+        return;
+    }
+
     let is_artist = matches!(item.kind, ShelfItemKind::Artist { .. });
     let rounding = if is_artist { (art_size * 0.5) as u8 } else { 12 };
 
     ui.allocate_ui_with_layout(
-        Vec2::new(art_size, art_size + 52.0),
+        card_size,
         egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
             let tex = images.get_or_load(None, item.thumbnail_url.as_deref());
@@ -3289,7 +3298,7 @@ pub fn render_settings(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                     ui.horizontal(|ui| {
                         ui.label("Artwork cache limit (MB):");
                         changed |= ui
-                            .add(egui::Slider::new(&mut v.settings.max_thumbnail_cache_mb, 4..=64))
+                            .add(egui::Slider::new(&mut v.settings.max_thumbnail_cache_mb, 8..=96))
                             .changed();
                     });
 

@@ -1763,6 +1763,7 @@ impl YtmApp {
         let mut seek_target_secs: Option<f64> = None;
         let mut search_bar_rect: Option<Rect> = None;
         let mut remove_recent_search: Option<String> = None;
+        self.images.begin_frame();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             // 1. Exact YouTube Music Desktop Top Header Bar (64px)
             let side_w_for_header = if self.sidebar_collapsed { 72.0 } else { 232.0 };
@@ -3076,6 +3077,7 @@ impl YtmApp {
             }
         }
 
+        self.images.end_frame();
         self.rasterizer.free_textures(&full_output.textures_delta);
         self.last_render = Instant::now();
         self.needs_repaint = false;

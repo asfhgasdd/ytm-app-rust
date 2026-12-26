@@ -261,7 +261,7 @@ impl Default for AppSettings {
             prefer_m4a_downloads: true,
             offline_mode: false,
             download_dir,
-            max_thumbnail_cache_mb: 12,
+            max_thumbnail_cache_mb: 24,
             popup: PopupSettings::default(),
             global_keybinds_enabled: false, // Optional! User can enable & customize any time
             keybinds: default_keybinds(),

@@ -27,17 +27,25 @@ struct LoadedThumbMsg {
     backdrop: Option<DecodedThumb>,
 }
 
+struct CachedTexture {
+    handle: TextureHandle,
+    bytes: usize,
+    last_used_frame: u64,
+}
+
 /// Bounded-RAM, zero-flicker LRU thumbnail manager with isolated resolution tiers:
 /// - Track rows (`96×96`, ~36 KB): sharp on 42×42 HiDPI rows without bloating RAM
-/// - Shelf cards (`220×220`, ~193 KB): crisp on Home/Explore/Library square cards
+/// - Shelf cards (`184×184`, ~135 KB): crisp on Home/Explore/Library square cards
 /// - Hero artwork (`544×544`, ~1.18 MB): isolated small LRU (never evicted by scrolling track rows!)
-/// - Blurred cover backdrop (`96×96`, ~36 KB): isolated LRU, 4-pass wide Gaussian-like blur
-///   with luminance normalization & smooth fade into `#030303` matching real `music.youtube.com`!
+/// - Blurred cover backdrop (`128×64`, ~32 KB): isolated LRU, 3-pass wide blur matching `music.youtube.com`
+/// - Frame-pinned eviction: textures used in the current or previous frame are NEVER evicted,
+///   making visible cover flickering mathematically impossible!
 pub struct ImageCache {
-    textures: HashMap<String, (TextureHandle, usize)>,
+    textures: HashMap<String, CachedTexture>,
     lru: VecDeque<String>,
     total_bytes: usize,
     max_bytes: usize,
+    frame_gen: u64,
 
     /// Dedicated hero-art cache so scrolling 100+ track rows NEVER evicts the active playlist/album cover!
     hi_textures: HashMap<String, TextureHandle>,
@@ -67,6 +75,7 @@ impl ImageCache {
             lru: VecDeque::new(),
             total_bytes: 0,
             max_bytes: max_mb.clamp(8, 128) * 1024 * 1024,
+            frame_gen: 1,
             hi_textures: HashMap::new(),
             hi_lru: VecDeque::new(),
             backdrops: HashMap::new(),
@@ -87,6 +96,16 @@ impl ImageCache {
 
     pub fn set_max_mb(&mut self, max_mb: usize) {
         self.max_bytes = max_mb.clamp(8, 128) * 1024 * 1024;
+        self.evict_if_needed();
+    }
+
+    /// Call once at the start of each UI frame so active on-screen covers are pinned against eviction.
+    pub fn begin_frame(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1).max(1);
+    }
+
+    /// Reclaim stale off-screen textures after a frame finishes (never touching visible covers).
+    pub fn end_frame(&mut self) {
         self.evict_if_needed();
     }
 
@@ -116,10 +135,13 @@ impl ImageCache {
                         }
                     }
                     CacheTier::Row | CacheTier::Card => {
-                        if let Some((_, prev_bytes)) =
-                            self.textures.insert(msg.key.clone(), (handle, bytes))
-                        {
-                            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+                        let entry = CachedTexture {
+                            handle,
+                            bytes,
+                            last_used_frame: self.frame_gen,
+                        };
+                        if let Some(prev) = self.textures.insert(msg.key.clone(), entry) {
+                            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
                         }
                         touch_lru(&mut self.lru, &msg.key);
                         self.total_bytes += bytes;
@@ -161,13 +183,13 @@ impl ImageCache {
         self.get_or_load_sized(local_path, url, 96, CacheTier::Row, "row", false)
     }
 
-    /// Standard card thumbnail (`220×220` crisp HiDPI for Home / Explore / Library cards).
+    /// Standard card thumbnail (`184×184` crisp HiDPI for Home / Explore / Library cards).
     pub fn get_or_load(
         &mut self,
         local_path: Option<&Path>,
         url: Option<&str>,
     ) -> Option<TextureHandle> {
-        self.get_or_load_sized(local_path, url, 220, CacheTier::Card, "std", false)
+        self.get_or_load_sized(local_path, url, 184, CacheTier::Card, "std", false)
     }
 
     /// Full Retina hero artwork (`544×544`) for Playlist cover & Now Playing view,
@@ -209,15 +231,17 @@ impl ImageCache {
         let base = make_cache_key(local_path, url)?;
         let key = format!("{prefix}:{base}");
 
-        // 1. Cache hit with genuine LRU promotion (prevents active items from ever being evicted!)
+        // 1. Cache hit with genuine LRU promotion + current-frame pin (prevents visible flicker!)
         if tier == CacheTier::Hero {
             if let Some(handle) = self.hi_textures.get(&key) {
                 touch_lru(&mut self.hi_lru, &key);
                 return Some(handle.clone());
             }
-        } else if let Some((handle, _)) = self.textures.get(&key) {
+        } else if let Some(entry) = self.textures.get_mut(&key) {
+            entry.last_used_frame = self.frame_gen;
+            let handle = entry.handle.clone();
             touch_lru(&mut self.lru, &key);
-            return Some(handle.clone());
+            return Some(handle);
         }
 
         // Fallback to any already-decoded tier while this tier finishes decoding (zero blink!)
@@ -275,15 +299,17 @@ impl ImageCache {
         fallback
     }
 
-    fn find_fallback_texture(&self, base: &str) -> Option<TextureHandle> {
+    fn find_fallback_texture(&mut self, base: &str) -> Option<TextureHandle> {
         if let Some(h) = self.hi_textures.get(&format!("hi:{base}")) {
             return Some(h.clone());
         }
-        if let Some((h, _)) = self.textures.get(&format!("std:{base}")) {
-            return Some(h.clone());
+        if let Some(entry) = self.textures.get_mut(&format!("std:{base}")) {
+            entry.last_used_frame = self.frame_gen;
+            return Some(entry.handle.clone());
         }
-        if let Some((h, _)) = self.textures.get(&format!("row:{base}")) {
-            return Some(h.clone());
+        if let Some(entry) = self.textures.get_mut(&format!("row:{base}")) {
+            entry.last_used_frame = self.frame_gen;
+            return Some(entry.handle.clone());
         }
         None
     }
@@ -304,15 +330,93 @@ impl ImageCache {
         None
     }
 
+    /// Evict only stale off-screen textures; never evict any texture rendered in the current
+    /// or previous frame so visible covers can never thrash or flicker back to skeleton.
     fn evict_if_needed(&mut self) {
-        while self.total_bytes > self.max_bytes {
+        if self.total_bytes <= self.max_bytes {
+            return;
+        }
+        let min_keep_frame = self.frame_gen.saturating_sub(1);
+        let mut remaining_checks = self.lru.len();
+        while self.total_bytes > self.max_bytes && remaining_checks > 0 {
+            remaining_checks -= 1;
             let Some(oldest) = self.lru.pop_front() else {
                 break;
             };
-            if let Some((_, bytes)) = self.textures.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            let is_pinned = self
+                .textures
+                .get(&oldest)
+                .map(|e| e.last_used_frame >= min_keep_frame)
+                .unwrap_or(false);
+            if is_pinned {
+                // Keep pinned visible entry at the back and check the next candidate
+                self.lru.push_back(oldest);
+                continue;
+            }
+            if let Some(entry) = self.textures.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_pinned_eviction_never_evicts_visible_covers_and_evicts_stale_ones() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = Context::default();
+        let mut cache = ImageCache::new(reqwest::Client::new(), rt.handle().clone(), 8);
+        // Set a tiny budget (400 bytes) to force aggressive eviction pressure
+        cache.max_bytes = 400;
+
+        cache.begin_frame();
+        // Insert 10 visible covers of 100 bytes each (1000 bytes > 400 byte cap!)
+        for i in 0..10 {
+            let key = format!("std:cover_{i}");
+            let h = ctx.load_texture(
+                &key,
+                ColorImage::new([2, 2], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+            );
+            cache.textures.insert(
+                key.clone(),
+                CachedTexture {
+                    handle: h,
+                    bytes: 100,
+                    last_used_frame: cache.frame_gen,
+                },
+            );
+            touch_lru(&mut cache.lru, &key);
+            cache.total_bytes += 100;
+            cache.evict_if_needed();
+        }
+        // All 10 covers rendered in this frame MUST remain pinned (zero flicker!)
+        assert_eq!(cache.textures.len(), 10);
+
+        // Advance two frames while only keeping covers 0..3 visible
+        cache.begin_frame();
+        cache.begin_frame();
+        for i in 0..3 {
+            let key = format!("std:cover_{i}");
+            if let Some(e) = cache.textures.get_mut(&key) {
+                e.last_used_frame = cache.frame_gen;
+            }
+            touch_lru(&mut cache.lru, &key);
+        }
+        cache.end_frame();
+
+        // Covers 0..3 stay pinned; stale covers 3..10 are evicted down to budget!
+        assert!(cache.total_bytes <= cache.max_bytes);
+        for i in 0..3 {
+            assert!(cache.textures.contains_key(&format!("std:cover_{i}")));
+        }
+        assert!(cache.textures.len() <= 4);
     }
 }
 
