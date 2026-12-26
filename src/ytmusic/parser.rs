@@ -809,6 +809,7 @@ pub fn parse_playlist_detail_with_continuation(
             subtitle,
             description,
             thumbnail_url,
+            local_thumb_path: None,
             tracks,
         },
         continuation,

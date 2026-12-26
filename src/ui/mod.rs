@@ -27,7 +27,8 @@ use crate::ui::theme::{
 use crate::ui::views::{
     render_downloads, render_explore, render_home, render_library, render_player_overlay,
     render_playlist, render_search, render_settings, sidebar_nav_item, sidebar_playlist_item,
-    ytm_white_pill_btn, LibrarySubTab, NavTab, PlaylistSort, SettingsSubTab, UiIntent, ViewCtx,
+    ytm_white_pill_btn, DownloadsSubTab, LibrarySubTab, NavTab, PlaylistSort, SettingsSubTab,
+    UiIntent, ViewCtx,
 };
 use crate::ytmusic::auth::AuthSession;
 use crate::ytmusic::browser_login::run_interactive_google_login;
@@ -170,6 +171,7 @@ struct YtmApp {
     session_expired: bool,
     download_dir_draft: String,
     download_filter: String,
+    downloads_subtab: DownloadsSubTab,
     auth_busy: bool,
     login_cancel: Option<Arc<AtomicBool>>,
     auth_status_msg: Option<(bool, String)>,
@@ -312,6 +314,7 @@ impl YtmApp {
             session_expired: false,
             download_dir_draft,
             download_filter: String::new(),
+            downloads_subtab: DownloadsSubTab::All,
             auth_busy: false,
             login_cancel: None,
             auth_status_msg: None,
@@ -401,6 +404,21 @@ impl YtmApp {
 
     fn trigger_open_browse(&mut self, browse_id: String) {
         if self.settings.offline_mode {
+            if let Some(offline_detail) = self.offline.get_offline_playlist_detail(&browse_id) {
+                self.player_overlay_open = false;
+                self.active_tab = NavTab::Playlist;
+                self.playlist_loading = false;
+                self.playlist_sort = PlaylistSort::Default;
+                self.playlist_menu_open = false;
+                self.playlist_find_open = false;
+                self.playlist_find_query.clear();
+                self.playlist_edit_open = false;
+                self.playlist_share_open = false;
+                self.playlist_confirm_delete = false;
+                self.playlist_detail = Some(offline_detail);
+                self.needs_repaint = true;
+                return;
+            }
             self.show_toast("Unavailable while offline");
             return;
         }
@@ -1263,6 +1281,40 @@ impl YtmApp {
                     }
                     self.show_toast(format!("Downloading {count} songs"));
                 }
+                UiIntent::DownloadPlaylist(detail) => {
+                    let title = detail.title.clone();
+                    let queued = self.offline.start_download_playlist(
+                        self.rt.handle(),
+                        self.ytm.clone(),
+                        detail,
+                        self.settings.audio_quality,
+                        self.settings.prefer_m4a_downloads,
+                    );
+                    if queued > 0 {
+                        self.show_toast(format!("Downloading \"{title}\" ({queued} songs)"));
+                    } else {
+                        self.show_toast(format!("Saved \"{title}\" to Downloads"));
+                    }
+                }
+                UiIntent::OpenOfflinePlaylist(browse_id) => {
+                    if let Some(detail) = self.offline.get_offline_playlist_detail(&browse_id) {
+                        self.player_overlay_open = false;
+                        self.active_tab = NavTab::Playlist;
+                        self.playlist_loading = false;
+                        self.playlist_sort = PlaylistSort::Default;
+                        self.playlist_menu_open = false;
+                        self.playlist_find_open = false;
+                        self.playlist_find_query.clear();
+                        self.playlist_edit_open = false;
+                        self.playlist_share_open = false;
+                        self.playlist_confirm_delete = false;
+                        self.playlist_detail = Some(detail);
+                    }
+                }
+                UiIntent::DeleteOfflinePlaylist(browse_id) => {
+                    self.offline.delete_playlist(&browse_id);
+                    self.show_toast("Removed playlist from downloads");
+                }
                 UiIntent::DeleteOffline(video_id) => {
                     self.offline.delete_track(&video_id);
                     self.show_toast("Removed from downloads");
@@ -1636,7 +1688,10 @@ impl YtmApp {
         } else if self.active_tab == NavTab::Playlist {
             self.playlist_detail
                 .as_ref()
-                .and_then(|d| self.images.get_blurred_backdrop(None, d.thumbnail_url.as_deref()))
+                .and_then(|d| {
+                    self.images
+                        .get_blurred_backdrop(d.local_thumb_path.as_deref(), d.thumbnail_url.as_deref())
+                })
         } else {
             None
         };
@@ -2286,10 +2341,19 @@ impl YtmApp {
 
                         egui::ScrollArea::vertical().id_salt("sidebar_playlists").show(ui, |ui| {
                             let dl_count = self.offline.list_tracks().len();
+                            let dl_pl_count = self.offline.list_playlists().len();
+                            let dl_sub = if dl_pl_count > 0 {
+                                format!(
+                                    "{dl_pl_count} {} • {dl_count} songs",
+                                    if dl_pl_count == 1 { "playlist" } else { "playlists" }
+                                )
+                            } else {
+                                format!("{dl_count} songs")
+                            };
                             if sidebar_playlist_item(
                                 ui,
                                 "Downloaded Music",
-                                &format!("{dl_count} songs"),
+                                &dl_sub,
                                 nav_active(NavTab::Downloads),
                             )
                             .clicked()
@@ -2431,6 +2495,7 @@ impl YtmApp {
                         auth_status_msg: self.auth_status_msg.as_ref(),
                         download_dir_draft: &mut self.download_dir_draft,
                         download_filter: &mut self.download_filter,
+                        downloads_subtab: &mut self.downloads_subtab,
                         search_input: &mut self.search_input,
                         search_filter: &mut self.search_filter,
                         search_loading: self.search_loading,

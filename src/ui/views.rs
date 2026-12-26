@@ -35,6 +35,13 @@ pub enum LibrarySubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadsSubTab {
+    All,
+    Playlists,
+    Songs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSubTab {
     Account,
     PlaybackOffline,
@@ -77,6 +84,9 @@ pub enum UiIntent {
     AddToQueue(Track),
     DownloadTrack(Track),
     DownloadMany(Vec<Track>),
+    DownloadPlaylist(PlaylistDetail),
+    OpenOfflinePlaylist(String),
+    DeleteOfflinePlaylist(String),
     DeleteOffline(String),
     OpenBrowse { browse_id: String },
     PlayBrowse { browse_id: String, shuffle: bool },
@@ -150,6 +160,7 @@ pub struct ViewCtx<'a> {
     pub auth_status_msg: Option<&'a (bool, String)>,
     pub download_dir_draft: &'a mut String,
     pub download_filter: &'a mut String,
+    pub downloads_subtab: &'a mut DownloadsSubTab,
     pub search_input: &'a mut String,
     pub search_filter: &'a mut SearchFilter,
     pub search_loading: bool,
@@ -943,17 +954,25 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
 pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
     let accent = accent_color(v.settings.accent);
     let all_tracks = v.offline.list_tracks();
+    let all_playlists = v.offline.list_playlists();
     let total_bytes = v.offline.total_storage_bytes();
     let active_dls = v.offline.active_download_count();
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new("Downloads").size(26.0).strong().color(TEXT_PRIMARY));
-            let mut sub = format!("{} songs  •  {}", all_tracks.len(), format_bytes(total_bytes));
-            if active_dls > 0 {
-                sub.push_str(&format!("  •  {active_dls} downloading"));
+            let mut parts = Vec::new();
+            if !all_playlists.is_empty() {
+                let pl_word = if all_playlists.len() == 1 { "playlist" } else { "playlists" };
+                parts.push(format!("{} {pl_word}", all_playlists.len()));
             }
-            ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+            let song_word = if all_tracks.len() == 1 { "song" } else { "songs" };
+            parts.push(format!("{} {song_word}", all_tracks.len()));
+            parts.push(format_bytes(total_bytes));
+            if active_dls > 0 {
+                parts.push(format!("{active_dls} downloading"));
+            }
+            ui.label(RichText::new(parts.join("  •  ")).size(13.0).color(TEXT_SECONDARY));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, Icon::Folder, 16.0, 32.0, TEXT_SECONDARY, Color32::WHITE, "Open downloads folder").clicked() {
@@ -967,6 +986,21 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
                 intents.push(UiIntent::ToggleOfflineMode(off));
             }
         });
+    });
+
+    ui.add_space(12.0);
+    // Filter chips (All | Playlists | Songs) matching desktop YTM Library chips
+    ui.horizontal(|ui| {
+        for (sub, label) in [
+            (DownloadsSubTab::All, "All"),
+            (DownloadsSubTab::Playlists, "Playlists"),
+            (DownloadsSubTab::Songs, "Songs"),
+        ] {
+            let sel = *v.downloads_subtab == sub;
+            if ytm_filter_chip(ui, label, sel).clicked() {
+                *v.downloads_subtab = sub;
+            }
+        }
     });
 
     ui.add_space(12.0);
@@ -998,6 +1032,10 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
     ui.add_space(14.0);
 
     let q = v.download_filter.trim().to_ascii_lowercase();
+    let filtered_playlists: Vec<_> = all_playlists
+        .into_iter()
+        .filter(|p| q.is_empty() || p.title.to_ascii_lowercase().contains(&q))
+        .collect();
     let filtered: Vec<Track> = all_tracks
         .into_iter()
         .filter(|t| {
@@ -1007,13 +1045,24 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
         })
         .collect();
 
-    if filtered.is_empty() {
+    let show_playlists = matches!(*v.downloads_subtab, DownloadsSubTab::All | DownloadsSubTab::Playlists);
+    let show_songs = matches!(*v.downloads_subtab, DownloadsSubTab::All | DownloadsSubTab::Songs);
+
+    let is_empty = (!show_playlists || filtered_playlists.is_empty())
+        && (!show_songs || filtered.is_empty());
+
+    if is_empty {
         ui.add_space(28.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("No downloaded songs").size(18.0).strong());
+            let title = if *v.downloads_subtab == DownloadsSubTab::Playlists {
+                "No downloaded playlists"
+            } else {
+                "No downloaded songs"
+            };
+            ui.label(RichText::new(title).size(18.0).strong());
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Download songs from Search, Playlists, or Library to listen offline.")
+                RichText::new("Download songs or playlists to listen offline.")
                     .size(13.5)
                     .color(TEXT_SECONDARY),
             );
@@ -1021,40 +1070,204 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
         return;
     }
 
-    let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
-    ScrollArea::vertical()
-        .id_salt("downloads_rows_scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
-            for i in row_range {
-                let track = &filtered[i];
-                let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
-                if let Some(act) = render_track_row(
-                    ui,
-                    Some(i),
-                    track,
-                    is_cur,
-                    true,
-                    None,
-                    v.settings.compact_mode,
-                    v.settings.offline_mode,
-                    true,
-                    accent,
-                    v.images,
-                ) {
-                    match act {
-                        TrackRowAction::Play => intents.push(UiIntent::PlayList {
-                            tracks: filtered.clone(),
-                            start_index: i,
-                            shuffle: false,
-                        }),
-                        TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
-                        TrackRowAction::DeleteOffline => intents.push(UiIntent::DeleteOffline(track.video_id.clone())),
-                        TrackRowAction::Download => {}
+    // Downloaded Playlists section (cards matching desktop YTM Library Playlists grid!)
+    if show_playlists && !filtered_playlists.is_empty() {
+        if *v.downloads_subtab == DownloadsSubTab::All {
+            ui.label(RichText::new("Playlists").size(18.0).strong().color(TEXT_PRIMARY));
+            ui.add_space(10.0);
+        }
+        let pl_area_max_h = if *v.downloads_subtab == DownloadsSubTab::All && !filtered.is_empty() {
+            240.0
+        } else {
+            ui.available_height()
+        };
+        ScrollArea::vertical()
+            .id_salt("downloads_playlists_scroll")
+            .max_height(pl_area_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 18.0);
+                    for pl in &filtered_playlists {
+                        let card_w = 160.0_f32;
+                        let dl_n = v.offline.downloaded_track_count_for_playlist(pl);
+                        let total_n = pl.track_video_ids.len();
+                        let sub = if dl_n < total_n {
+                            format!("{dl_n}/{total_n} downloaded")
+                        } else if dl_n == 1 {
+                            "Playlist  •  1 song".to_string()
+                        } else {
+                            format!("Playlist  •  {dl_n} songs")
+                        };
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, card_w + 54.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                let tex = v.images.get_or_load(
+                                    pl.local_thumb_path.as_deref(),
+                                    pl.thumbnail_url.as_deref(),
+                                );
+                                let art_resp = draw_thumb(
+                                    ui,
+                                    tex.as_ref(),
+                                    Vec2::splat(card_w),
+                                    10,
+                                    accent,
+                                    false,
+                                );
+                                let hovered = art_resp.hovered()
+                                    || ui.rect_contains_pointer(art_resp.rect);
+
+                                let mut play_clicked = false;
+                                let mut del_clicked = false;
+                                if hovered {
+                                    ui.painter().rect_filled(
+                                        art_resp.rect,
+                                        CornerRadius::same(10),
+                                        Color32::from_rgba_premultiplied(0, 0, 0, 105),
+                                    );
+                                    // Bottom-right Play circle
+                                    let play_c = pos2(
+                                        art_resp.rect.right() - 26.0,
+                                        art_resp.rect.bottom() - 26.0,
+                                    );
+                                    let play_r = egui::Rect::from_center_size(play_c, Vec2::splat(36.0));
+                                    let pr = ui.interact(
+                                        play_r,
+                                        ui.id().with(("dl_pl_play", &pl.browse_id)),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        play_c,
+                                        18.0,
+                                        if pr.hovered() {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgba_premultiplied(20, 20, 20, 220)
+                                        },
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        play_c,
+                                        14.0,
+                                        Icon::Play,
+                                        if pr.hovered() { Color32::BLACK } else { Color32::WHITE },
+                                    );
+                                    if pr.clicked() {
+                                        play_clicked = true;
+                                    }
+
+                                    // Top-right remove playlist button
+                                    let del_c = pos2(
+                                        art_resp.rect.right() - 18.0,
+                                        art_resp.rect.top() + 18.0,
+                                    );
+                                    let del_r = egui::Rect::from_center_size(del_c, Vec2::splat(26.0));
+                                    let dr = ui.interact(
+                                        del_r,
+                                        ui.id().with(("dl_pl_del", &pl.browse_id)),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        del_c,
+                                        13.0,
+                                        Color32::from_rgba_premultiplied(20, 20, 20, 210),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        del_c,
+                                        12.0,
+                                        Icon::Trash,
+                                        if dr.hovered() { Color32::WHITE } else { TEXT_SECONDARY },
+                                    );
+                                    if dr.clicked() {
+                                        del_clicked = true;
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+                                let title_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&pl.title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sub).size(12.0).color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+
+                                if del_clicked {
+                                    intents.push(UiIntent::DeleteOfflinePlaylist(pl.browse_id.clone()));
+                                } else if play_clicked {
+                                    if let Some(detail) = v.offline.get_offline_playlist_detail(&pl.browse_id) {
+                                        if !detail.tracks.is_empty() {
+                                            intents.push(UiIntent::PlayList {
+                                                tracks: detail.tracks,
+                                                start_index: 0,
+                                                shuffle: false,
+                                            });
+                                        }
+                                    }
+                                } else if art_resp.clicked() || title_resp.clicked() {
+                                    intents.push(UiIntent::OpenOfflinePlaylist(pl.browse_id.clone()));
+                                }
+                            },
+                        );
+                    }
+                });
+            });
+
+        if show_songs && !filtered.is_empty() {
+            ui.add_space(16.0);
+            ui.label(RichText::new("Songs").size(18.0).strong().color(TEXT_PRIMARY));
+            ui.add_space(8.0);
+        }
+    }
+
+    if show_songs && !filtered.is_empty() {
+        let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
+        ScrollArea::vertical()
+            .id_salt("downloads_rows_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+                for i in row_range {
+                    let track = &filtered[i];
+                    let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
+                    if let Some(act) = render_track_row(
+                        ui,
+                        Some(i),
+                        track,
+                        is_cur,
+                        true,
+                        None,
+                        v.settings.compact_mode,
+                        v.settings.offline_mode,
+                        true,
+                        accent,
+                        v.images,
+                    ) {
+                        match act {
+                            TrackRowAction::Play => intents.push(UiIntent::PlayList {
+                                tracks: filtered.clone(),
+                                start_index: i,
+                                shuffle: false,
+                            }),
+                            TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                            TrackRowAction::DeleteOffline => intents.push(UiIntent::DeleteOffline(track.video_id.clone())),
+                            TrackRowAction::Download => {}
+                        }
                     }
                 }
-            }
-        });
+            });
+    }
 }
 
 pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
@@ -1075,7 +1288,7 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
     let full_rect = ui.max_rect();
     if let Some(bd) = v
         .images
-        .get_blurred_backdrop(None, detail.thumbnail_url.as_deref())
+        .get_blurred_backdrop(detail.local_thumb_path.as_deref(), detail.thumbnail_url.as_deref())
     {
         // Exact continuous total backdrop height (64px top bar + rest of viewport hero) for 0px UV seam!
         let total_h = v.backdrop_total_h;
@@ -1121,7 +1334,7 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                 let art_sz = (left_col_w - 64.0).clamp(210.0, 268.0);
                 let tex = v
                     .images
-                    .get_or_load_hi_res(None, detail.thumbnail_url.as_deref());
+                    .get_or_load_hi_res(detail.local_thumb_path.as_deref(), detail.thumbnail_url.as_deref());
                 draw_thumb(ui, tex.as_ref(), Vec2::splat(art_sz), 14, accent, false);
 
                 ui.add_space(18.0);
@@ -1291,7 +1504,7 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                                             }
                                             if ytm_menu_row(ui, Icon::Downloads, "Download").clicked() {
                                                 *v.playlist_menu_open = false;
-                                                intents.push(UiIntent::DownloadMany(detail.tracks.clone()));
+                                                intents.push(UiIntent::DownloadPlaylist(detail.clone()));
                                             }
                                             if ytm_menu_row(ui, Icon::PlaylistAdd, "Save to playlist").clicked() {
                                                 *v.playlist_menu_open = false;

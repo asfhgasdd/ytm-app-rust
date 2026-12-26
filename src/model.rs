@@ -158,7 +158,21 @@ pub struct PlaylistDetail {
     pub subtitle: String,
     pub description: Option<String>,
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub local_thumb_path: Option<PathBuf>,
     pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflinePlaylist {
+    pub browse_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: Option<String>,
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub local_thumb_path: Option<PathBuf>,
+    pub track_video_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

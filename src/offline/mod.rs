@@ -1,4 +1,4 @@
-use crate::model::{AudioQuality, DownloadStatus, Track};
+use crate::model::{AudioQuality, DownloadStatus, OfflinePlaylist, PlaylistDetail, Track};
 use crate::ytmusic::YtMusicClient;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use futures_util::StreamExt;
@@ -30,13 +30,16 @@ pub enum OfflineEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct OfflineCatalog {
     tracks: Vec<Track>,
+    #[serde(default)]
+    playlists: Vec<OfflinePlaylist>,
 }
 
-/// Manages offline downloaded songs, cover art caching, and local catalog persistence.
+/// Manages offline downloaded songs, playlists, cover art caching, and local catalog persistence.
 #[derive(Clone)]
 pub struct OfflineManager {
     download_dir: Arc<RwLock<PathBuf>>,
     tracks: Arc<RwLock<Vec<Track>>>,
+    playlists: Arc<RwLock<Vec<OfflinePlaylist>>>,
     active_downloads: Arc<RwLock<HashMap<String, DownloadStatus>>>,
     event_tx: Sender<OfflineEvent>,
     event_rx: Receiver<OfflineEvent>,
@@ -59,6 +62,7 @@ impl OfflineManager {
         let mgr = Self {
             download_dir: Arc::new(RwLock::new(download_dir)),
             tracks: Arc::new(RwLock::new(Vec::new())),
+            playlists: Arc::new(RwLock::new(Vec::new())),
             active_downloads: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             event_rx,
@@ -85,6 +89,142 @@ impl OfflineManager {
 
     pub fn list_tracks(&self) -> Vec<Track> {
         self.tracks.read().clone()
+    }
+
+    pub fn list_playlists(&self) -> Vec<OfflinePlaylist> {
+        self.playlists.read().clone()
+    }
+
+    /// Reconstruct a downloaded playlist as a full `PlaylistDetail` in its exact original track order.
+    pub fn get_offline_playlist_detail(&self, browse_id: &str) -> Option<PlaylistDetail> {
+        let pl = self
+            .playlists
+            .read()
+            .iter()
+            .find(|p| p.browse_id == browse_id)
+            .cloned()?;
+        let all_tracks = self.tracks.read();
+        let mut tracks = Vec::with_capacity(pl.track_video_ids.len());
+        for vid in &pl.track_video_ids {
+            if let Some(t) = all_tracks
+                .iter()
+                .find(|t| &t.video_id == vid && t.is_offline_available())
+            {
+                tracks.push(t.clone());
+            }
+        }
+        Some(PlaylistDetail {
+            browse_id: pl.browse_id,
+            title: pl.title,
+            subtitle: pl.subtitle,
+            description: pl.description,
+            thumbnail_url: pl.thumbnail_url,
+            local_thumb_path: pl.local_thumb_path,
+            tracks,
+        })
+    }
+
+    pub fn downloaded_track_count_for_playlist(&self, pl: &OfflinePlaylist) -> usize {
+        let all_tracks = self.tracks.read();
+        pl.track_video_ids
+            .iter()
+            .filter(|vid| {
+                all_tracks
+                    .iter()
+                    .any(|t| &t.video_id == *vid && t.is_offline_available())
+            })
+            .count()
+    }
+
+    pub fn delete_playlist(&self, browse_id: &str) {
+        let removed = {
+            let mut list = self.playlists.write();
+            if let Some(pos) = list.iter().position(|p| p.browse_id == browse_id) {
+                Some(list.remove(pos))
+            } else {
+                None
+            }
+        };
+        if let Some(pl) = removed {
+            if let Some(tp) = pl.local_thumb_path {
+                let _ = fs::remove_file(tp);
+            }
+            let _ = self.save_catalog();
+            let _ = self.event_tx.send(OfflineEvent::CatalogChanged);
+        }
+    }
+
+    /// Save playlist metadata (so it immediately shows up under Downloads -> Playlists),
+    /// cache its cover art locally, and download all tracks in the playlist.
+    pub fn start_download_playlist(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: YtMusicClient,
+        detail: PlaylistDetail,
+        quality: AudioQuality,
+        prefer_m4a: bool,
+    ) -> usize {
+        let existing_thumb = self
+            .playlists
+            .read()
+            .iter()
+            .find(|p| p.browse_id == detail.browse_id)
+            .and_then(|p| p.local_thumb_path.clone())
+            .filter(|p| p.exists());
+
+        let offline_pl = OfflinePlaylist {
+            browse_id: detail.browse_id.clone(),
+            title: detail.title.clone(),
+            subtitle: detail.subtitle.clone(),
+            description: detail.description.clone(),
+            thumbnail_url: detail.thumbnail_url.clone(),
+            local_thumb_path: existing_thumb.or(detail.local_thumb_path.clone()),
+            track_video_ids: detail.tracks.iter().map(|t| t.video_id.clone()).collect(),
+        };
+
+        {
+            let mut list = self.playlists.write();
+            list.retain(|p| p.browse_id != offline_pl.browse_id);
+            list.insert(0, offline_pl.clone());
+        }
+        let _ = self.save_catalog();
+        let _ = self.event_tx.send(OfflineEvent::CatalogChanged);
+
+        // Cache playlist cover art locally so it renders crisply in Offline Mode too
+        if let Some(thumb_url) = detail.thumbnail_url.clone() {
+            let mgr = self.clone();
+            let bid = detail.browse_id.clone();
+            rt.spawn(async move {
+                if let Ok(resp) = mgr.download_http.get(&thumb_url).send().await {
+                    if resp_ok_bytes(&resp) {
+                        if let Ok(bytes) = resp.bytes().await {
+                            let tp = mgr
+                                .covers_dir()
+                                .join(format!("pl_{}.img", sanitize_filename(&bid)));
+                            if fs::write(&tp, &bytes).is_ok() {
+                                {
+                                    let mut list = mgr.playlists.write();
+                                    if let Some(p) = list.iter_mut().find(|p| p.browse_id == bid) {
+                                        p.local_thumb_path = Some(tp);
+                                    }
+                                }
+                                let _ = mgr.save_catalog();
+                                let _ = mgr.event_tx.send(OfflineEvent::CatalogChanged);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut queued = 0usize;
+        for track in detail.tracks {
+            if !self.is_downloaded(&track.video_id) {
+                self.start_download(rt, client.clone(), track, quality, prefer_m4a);
+                queued += 1;
+            }
+        }
+        queued
     }
 
     pub fn get_offline_track(&self, video_id: &str) -> Option<Track> {
@@ -135,11 +275,20 @@ impl OfflineManager {
         let dir = self.download_dir();
         let _ = fs::create_dir_all(&dir);
 
-        let mut loaded = fs::read_to_string(self.catalog_path())
+        let parsed_catalog = fs::read_to_string(self.catalog_path())
             .ok()
             .and_then(|s| serde_json::from_str::<OfflineCatalog>(&s).ok())
-            .map(|c| c.tracks)
             .unwrap_or_default();
+
+        let mut loaded = parsed_catalog.tracks;
+        let mut loaded_playlists = parsed_catalog.playlists;
+        for pl in &mut loaded_playlists {
+            if let Some(ref p) = pl.local_thumb_path {
+                if !p.exists() {
+                    pl.local_thumb_path = None;
+                }
+            }
+        }
 
         // Keep only entries whose audio file still exists on disk
         loaded.retain(|t| t.is_offline_available());
@@ -190,12 +339,14 @@ impl OfflineManager {
         }
 
         *self.tracks.write() = loaded;
+        *self.playlists.write() = loaded_playlists;
         let _ = self.save_catalog();
     }
 
     fn save_catalog(&self) -> Result<(), String> {
         let catalog = OfflineCatalog {
             tracks: self.tracks.read().clone(),
+            playlists: self.playlists.read().clone(),
         };
         let path = self.catalog_path();
         let tmp = path.with_extension("json.tmp");
@@ -721,6 +872,58 @@ mod tests {
             .expect("Audio stream has at least one packet");
         assert!(!first_pkt.data.is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_playlists_persist_and_reconstruct_in_order() {
+        let tmp = std::env::temp_dir().join(format!("ytm_rust_pl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let f1 = tmp.join("t1.m4a");
+        let f2 = tmp.join("t2.m4a");
+        fs::write(&f1, b"audio1").unwrap();
+        fs::write(&f2, b"audio2").unwrap();
+
+        let mgr = OfflineManager::new(tmp.clone());
+        let mk = |id: &str, title: &str, p: PathBuf| Track {
+            video_id: id.to_string(),
+            title: title.to_string(),
+            artists: vec!["Artist".to_string()],
+            album: None,
+            album_browse_id: None,
+            duration_secs: Some(120),
+            duration_text: Some("2:00".to_string()),
+            thumbnail_url: None,
+            is_explicit: false,
+            is_liked: None,
+            local_audio_path: Some(p),
+            local_thumb_path: None,
+            file_size_bytes: Some(6),
+            audio_format: Some("M4A".to_string()),
+        };
+        *mgr.tracks.write() = vec![mk("vid_b", "Second", f2), mk("vid_a", "First", f1)];
+        *mgr.playlists.write() = vec![OfflinePlaylist {
+            browse_id: "VLPL123".to_string(),
+            title: "Let's Larp".to_string(),
+            subtitle: "Playlist".to_string(),
+            description: None,
+            thumbnail_url: None,
+            local_thumb_path: None,
+            track_video_ids: vec!["vid_a".to_string(), "vid_b".to_string()],
+        }];
+        mgr.save_catalog().unwrap();
+
+        let mgr2 = OfflineManager::new(tmp.clone());
+        assert_eq!(mgr2.list_playlists().len(), 1);
+        let detail = mgr2.get_offline_playlist_detail("VLPL123").unwrap();
+        assert_eq!(detail.title, "Let's Larp");
+        assert_eq!(detail.tracks.len(), 2);
+        assert_eq!(detail.tracks[0].video_id, "vid_a");
+        assert_eq!(detail.tracks[1].video_id, "vid_b");
+
+        mgr2.delete_playlist("VLPL123");
+        assert!(mgr2.list_playlists().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 
