@@ -3,13 +3,19 @@ use crate::ytmusic::YtMusicClient;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
-use reqwest::header::USER_AGENT;
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+const DOWNLOAD_CHUNK_SIZE: u64 = 512 * 1024; // 512 KB chunks avoid YouTube single-GET throttling & resets
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const CHUNK_MAX_ATTEMPTS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum OfflineEvent {
@@ -34,18 +40,30 @@ pub struct OfflineManager {
     active_downloads: Arc<RwLock<HashMap<String, DownloadStatus>>>,
     event_tx: Sender<OfflineEvent>,
     event_rx: Receiver<OfflineEvent>,
+    download_sem: Arc<Semaphore>,
+    download_http: reqwest::Client,
 }
 
 impl OfflineManager {
     pub fn new(download_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&download_dir);
         let (event_tx, event_rx) = unbounded();
+        // Dedicated download HTTP client: per-read idle timeout instead of a 20s total cap,
+        // so large/long tracks never fail mid-stream with "error decoding response body".
+        let download_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(6)
+            .build()
+            .expect("Failed creating offline download HTTP client");
         let mgr = Self {
             download_dir: Arc::new(RwLock::new(download_dir)),
             tracks: Arc::new(RwLock::new(Vec::new())),
             active_downloads: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             event_rx,
+            download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            download_http,
         };
         mgr.reload_catalog();
         mgr
@@ -281,7 +299,13 @@ impl OfflineManager {
         quality: AudioQuality,
         prefer_m4a: bool,
     ) -> Result<Track, String> {
-        let stream = client
+        let _permit = self
+            .download_sem
+            .acquire()
+            .await
+            .map_err(|_| "Download queue closed".to_string())?;
+
+        let mut stream = client
             .resolve_audio_stream(&track.video_id, quality, prefer_m4a)
             .await?;
 
@@ -294,61 +318,41 @@ impl OfflineManager {
             sanitize_filename(&track.artist_display()),
             sanitize_filename(&track.video_id)
         );
-        let final_path = dir.join(format!("{base_name}.{}", stream.extension));
-        let part_path = dir.join(format!("{base_name}.{}.part", stream.extension));
+        let part_path = dir.join(format!("{base_name}.download.part"));
 
-        // Download audio stream in chunks (supports large files with tiny RAM!)
-        let resp = client
-            .http_client()
-            .get(&stream.url)
-            .header(USER_AGENT, &stream.user_agent)
-            .send()
-            .await
-            .map_err(|e| format!("Download request failed: {e}"))?;
+        let dl_res = self
+            .download_stream_to_part(
+                client,
+                &track.video_id,
+                quality,
+                prefer_m4a,
+                &mut stream,
+                &part_path,
+            )
+            .await;
 
-        if !resp.status().is_success() {
-            return Err(format!("Download HTTP error {}", resp.status()));
-        }
-
-        let total = resp.content_length().or(stream.content_length);
-        let mut file =
-            fs::File::create(&part_path).map_err(|e| format!("Create download file failed: {e}"))?;
-
-        let mut downloaded: u64 = 0;
-        let mut last_notified: u64 = 0;
-        let mut byte_stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = byte_stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
-            file.write_all(&chunk)
-                .map_err(|e| format!("Disk write error: {e}"))?;
-            downloaded += chunk.len() as u64;
-
-            if downloaded.saturating_sub(last_notified) >= 64 * 1024 || Some(downloaded) == total {
-                last_notified = downloaded;
-                let st = DownloadStatus::Downloading { downloaded, total };
-                self.active_downloads
-                    .write()
-                    .insert(track.video_id.clone(), st.clone());
-                let _ = self.event_tx.send(OfflineEvent::Progress {
-                    video_id: track.video_id.clone(),
-                    status: st,
-                });
+        let downloaded = match dl_res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(e);
             }
-        }
-        file.flush().map_err(|e| format!("Flush error: {e}"))?;
-        drop(file);
+        };
 
+        let final_path = dir.join(format!("{base_name}.{}", stream.extension));
+        let _ = fs::remove_file(&final_path);
         fs::rename(&part_path, &final_path)
             .map_err(|e| format!("Failed finalizing downloaded file: {e}"))?;
 
         // Also download cover thumbnail locally so Offline Mode shows crisp album art
         let mut local_thumb_path = None;
         if let Some(ref thumb_url) = track.thumbnail_url {
-            if let Ok(tresp) = client.http_client().get(thumb_url).send().await {
+            if let Ok(tresp) = self.download_http.get(thumb_url).send().await {
                 if resp_ok_bytes(&tresp) {
                     if let Ok(bytes) = tresp.bytes().await {
-                        let tp = self.covers_dir().join(format!("{}.img", sanitize_filename(&track.video_id)));
+                        let tp = self
+                            .covers_dir()
+                            .join(format!("{}.img", sanitize_filename(&track.video_id)));
                         if fs::write(&tp, &bytes).is_ok() {
                             local_thumb_path = Some(tp);
                         }
@@ -369,6 +373,243 @@ impl OfflineManager {
             stream.bitrate / 1000
         ));
         Ok(track)
+    }
+
+    /// Download audio stream reliably via 512 KB HTTP Range chunks with per-chunk retry
+    /// and automatic URL re-resolution on 403/410. Avoids YouTube's single-GET throttling
+    /// and mid-stream HTTP/2 resets ("error decoding response body").
+    async fn download_stream_to_part(
+        &self,
+        client: &YtMusicClient,
+        video_id: &str,
+        quality: AudioQuality,
+        prefer_m4a: bool,
+        stream: &mut crate::model::ResolvedStream,
+        part_path: &std::path::Path,
+    ) -> Result<u64, String> {
+        let mut file =
+            fs::File::create(part_path).map_err(|e| format!("Create download file failed: {e}"))?;
+
+        let mut total: Option<u64> = stream.content_length;
+        let mut offset: u64 = 0;
+        let mut last_notified: u64 = 0;
+        let mut url_refreshes: usize = 0;
+
+        loop {
+            if let Some(t) = total {
+                if t > 0 && offset >= t {
+                    break;
+                }
+            }
+
+            let end_inclusive = match total {
+                Some(t) if t > 0 => (offset + DOWNLOAD_CHUNK_SIZE - 1).min(t - 1),
+                _ => offset + DOWNLOAD_CHUNK_SIZE - 1,
+            };
+            let range_hdr = format!("bytes={offset}-{end_inclusive}");
+
+            let mut chunk_bytes: Option<(reqwest::StatusCode, Option<u64>, Vec<u8>)> = None;
+            let mut last_err = String::new();
+
+            for attempt in 0..CHUNK_MAX_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(250 * (attempt as u64))).await;
+                }
+
+                let resp = match self
+                    .download_http
+                    .get(&stream.url)
+                    .header(USER_AGENT, &stream.user_agent)
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(RANGE, &range_hdr)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("Download request failed: {e}");
+                        continue;
+                    }
+                };
+
+                let status = resp.status();
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    // Already reached EOF cleanly
+                    chunk_bytes = Some((status, total, Vec::new()));
+                    break;
+                }
+
+                if (status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE)
+                    && url_refreshes < 1
+                {
+                    // Stream URL expired mid-batch — re-resolve once with matching container!
+                    url_refreshes += 1;
+                    let want_m4a = stream.extension == "m4a";
+                    if let Ok(fresh) = client
+                        .resolve_audio_stream(video_id, quality, want_m4a)
+                        .await
+                    {
+                        if fresh.extension == stream.extension {
+                            *stream = fresh;
+                            if total.is_none() {
+                                total = stream.content_length;
+                            }
+                            continue;
+                        }
+                    }
+                    last_err = format!("Download HTTP error {status}");
+                    break;
+                }
+
+                if !status.is_success() {
+                    last_err = format!("Download HTTP error {status}");
+                    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        continue;
+                    }
+                    break;
+                }
+
+                let parsed_total = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .or_else(|| {
+                        if status == reqwest::StatusCode::OK {
+                            resp.content_length()
+                        } else {
+                            None
+                        }
+                    });
+
+                // If server ignored Range and returned 200 OK on chunk 0, stream directly to file
+                if status == reqwest::StatusCode::OK && offset == 0 {
+                    if parsed_total.is_some() {
+                        total = parsed_total;
+                    }
+                    let mut byte_stream = resp.bytes_stream();
+                    let mut streamed: u64 = 0;
+                    let mut stream_ok = true;
+                    while let Some(part) = byte_stream.next().await {
+                        match part {
+                            Ok(b) => {
+                                file.write_all(&b)
+                                    .map_err(|e| format!("Disk write error: {e}"))?;
+                                streamed += b.len() as u64;
+                                if streamed.saturating_sub(last_notified) >= 64 * 1024
+                                    || Some(streamed) == total
+                                {
+                                    last_notified = streamed;
+                                    self.emit_progress(video_id, streamed, total);
+                                }
+                            }
+                            Err(e) => {
+                                last_err = format!("Stream read error: {e}");
+                                stream_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if stream_ok && streamed > 0 {
+                        file.flush().map_err(|e| format!("Flush error: {e}"))?;
+                        self.emit_progress(video_id, streamed, Some(streamed));
+                        return Ok(streamed);
+                    }
+                    // Reset file if retrying after partial 200 failure
+                    file = fs::File::create(part_path)
+                        .map_err(|e| format!("Recreate download file failed: {e}"))?;
+                    continue;
+                }
+
+                match resp.bytes().await {
+                    Ok(b) => {
+                        chunk_bytes = Some((status, parsed_total, b.to_vec()));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("Chunk read error: {e}");
+                        continue;
+                    }
+                }
+            }
+
+            let Some((status, parsed_total, bytes)) = chunk_bytes else {
+                // One last fallback: if the preferred container failed at offset 0, try the alternate container!
+                if offset == 0 && url_refreshes == 0 {
+                    url_refreshes += 1;
+                    if let Ok(alt) = client
+                        .resolve_audio_stream(video_id, quality, !prefer_m4a)
+                        .await
+                    {
+                        *stream = alt;
+                        total = stream.content_length;
+                        continue;
+                    }
+                }
+                return Err(if last_err.is_empty() {
+                    "Download failed".to_string()
+                } else {
+                    last_err
+                });
+            };
+
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE || bytes.is_empty() {
+                break;
+            }
+
+            if let Some(t) = parsed_total {
+                total = Some(t);
+            }
+
+            file.write_all(&bytes)
+                .map_err(|e| format!("Disk write error: {e}"))?;
+            offset += bytes.len() as u64;
+
+            if offset.saturating_sub(last_notified) >= 64 * 1024 || Some(offset) == total {
+                last_notified = offset;
+                self.emit_progress(video_id, offset, total);
+            }
+
+            // Short read without Content-Range total means we reached EOF
+            if total.is_none() && (bytes.len() as u64) < DOWNLOAD_CHUNK_SIZE {
+                break;
+            }
+        }
+
+        if offset == 0 {
+            return Err("Downloaded audio stream was empty".to_string());
+        }
+        if let Some(t) = total {
+            if t > 0 && offset < t {
+                return Err(format!("Incomplete download ({offset}/{t} bytes)"));
+            }
+        }
+
+        file.flush().map_err(|e| format!("Flush error: {e}"))?;
+        self.emit_progress(video_id, offset, Some(offset));
+        Ok(offset)
+    }
+
+    fn emit_progress(&self, video_id: &str, downloaded: u64, total: Option<u64>) {
+        let st = DownloadStatus::Downloading { downloaded, total };
+        self.active_downloads
+            .write()
+            .insert(video_id.to_string(), st.clone());
+        let _ = self.event_tx.send(OfflineEvent::Progress {
+            video_id: video_id.to_string(),
+            status: st,
+        });
+    }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    // Format: "bytes 0-524287/3849201"
+    let slash = header.rfind('/')?;
+    let total_str = header[slash + 1..].trim();
+    if total_str == "*" {
+        None
+    } else {
+        total_str.parse::<u64>().ok()
     }
 }
 
@@ -418,6 +659,69 @@ mod tests {
     fn sanitize_filename_strips_windows_forbidden_chars() {
         assert_eq!(sanitize_filename("Song: <A/B>?*\"|"), "Song_ _A_B_____");
         assert_eq!(sanitize_filename("..."), "track");
+    }
+
+    #[test]
+    fn parse_content_range_total_extracts_size() {
+        assert_eq!(parse_content_range_total("bytes 0-524287/3849201"), Some(3849201));
+        assert_eq!(parse_content_range_total("bytes 0-100/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+    }
+
+    #[test]
+    fn live_downloads_complete_track_and_decodes_cleanly() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("ytm_rust_live_dl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mgr = OfflineManager::new(tmp.clone());
+        let client = YtMusicClient::new();
+
+        let track = Track {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Never Gonna Give You Up".to_string(),
+            artists: vec!["Rick Astley".to_string()],
+            album: None,
+            album_browse_id: None,
+            duration_secs: Some(212),
+            duration_text: Some("3:32".to_string()),
+            thumbnail_url: None,
+            is_explicit: false,
+            is_liked: None,
+            local_audio_path: None,
+            local_thumb_path: None,
+            file_size_bytes: None,
+            audio_format: None,
+        };
+
+        let saved = rt
+            .block_on(mgr.download_track_inner(&client, track, AudioQuality::High, true))
+            .expect("Live chunked download should succeed without stream read errors");
+
+        let audio_path = saved.local_audio_path.expect("local_audio_path set");
+        let meta = fs::metadata(&audio_path).expect("downloaded file exists");
+        assert!(meta.len() > 200_000, "downloaded audio too small: {} bytes", meta.len());
+
+        // Verify Symphonia can open and decode packets from the downloaded file!
+        let f = fs::File::open(&audio_path).unwrap();
+        let mss = symphonia::core::io::MediaSourceStream::new(Box::new(f), Default::default());
+        let mut hint = symphonia::core::formats::probe::Hint::new();
+        if let Some(ext) = audio_path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let mut probed = symphonia::default::get_probe()
+            .probe(&hint, mss, Default::default(), Default::default())
+            .expect("Downloaded file should probe cleanly in Symphonia");
+        let first_pkt = probed
+            .next_packet()
+            .expect("First audio packet readable")
+            .expect("Audio stream has at least one packet");
+        assert!(!first_pkt.data.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
