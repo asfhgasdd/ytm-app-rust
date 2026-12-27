@@ -27,6 +27,11 @@ pub enum Icon {
     VolumeMute,
     ThumbUp,
     ThumbUpFilled,
+    ThumbDown,
+    ThumbDownFilled,
+    Album,
+    Artist,
+    Account,
     QueueAdd,
     ChevronUp,
     ChevronDown,
@@ -52,6 +57,8 @@ pub enum Icon {
     Charts,
     Moods,
     History,
+    Fullscreen,
+    FullscreenExit,
 }
 
 /// Draw the official YouTube Music logo (`assets/ytm_logo_144.png`) cached as a tiny CPU texture.
@@ -573,6 +580,75 @@ pub fn paint_icon(p: &Painter, c: Pos2, size: f32, icon: Icon, color: Color32) {
             p.circle_stroke(c, s * 0.74, st);
             p.line_segment([c, pos2(c.x, c.y - s * 0.42)], st);
             p.line_segment([c, pos2(c.x + s * 0.34, c.y + s * 0.16)], st);
+        }
+        Icon::ThumbDown | Icon::ThumbDownFilled => {
+            // Exact 180-degree mirror of ThumbUp for symmetrical Like / Dislike icons
+            let cuff = Rect::from_min_max(pos2(c.x + s * 0.38, c.y - s * 0.68), pos2(c.x + s * 0.74, c.y + s * 0.08));
+            let hand = vec![
+                pos2(c.x + s * 0.28, c.y + s * 0.06),
+                pos2(c.x + s * 0.02, c.y + s * 0.74),
+                pos2(c.x - s * 0.20, c.y + s * 0.68),
+                pos2(c.x - s * 0.14, c.y + s * 0.16),
+                pos2(c.x - s * 0.74, c.y + s * 0.16),
+                pos2(c.x - s * 0.60, c.y - s * 0.68),
+                pos2(c.x + s * 0.28, c.y - s * 0.68),
+            ];
+            if icon == Icon::ThumbDownFilled {
+                p.rect_filled(cuff, CornerRadius::same(1), color);
+                p.add(egui::Shape::convex_polygon(hand, color, Stroke::NONE));
+            } else {
+                p.rect_stroke(cuff, CornerRadius::same(1), st, egui::StrokeKind::Middle);
+                p.add(egui::Shape::closed_line(hand, st));
+            }
+        }
+        Icon::Album => {
+            p.circle_stroke(c, s * 0.76, st);
+            p.circle_stroke(c, s * 0.24, st);
+        }
+        Icon::Artist => {
+            p.circle_stroke(pos2(c.x, c.y - s * 0.26), s * 0.32, st);
+            p.line_segment([pos2(c.x - s * 0.56, c.y + s * 0.66), pos2(c.x - s * 0.34, c.y + s * 0.26)], st);
+            p.line_segment([pos2(c.x - s * 0.34, c.y + s * 0.26), pos2(c.x + s * 0.34, c.y + s * 0.26)], st);
+            p.line_segment([pos2(c.x + s * 0.34, c.y + s * 0.26), pos2(c.x + s * 0.56, c.y + s * 0.66)], st);
+        }
+        Icon::Account => {
+            p.circle_stroke(c, s * 0.78, st);
+            p.circle_stroke(pos2(c.x, c.y - s * 0.16), s * 0.24, st);
+            p.line_segment([pos2(c.x - s * 0.42, c.y + s * 0.52), pos2(c.x - s * 0.22, c.y + s * 0.24)], st);
+            p.line_segment([pos2(c.x - s * 0.22, c.y + s * 0.24), pos2(c.x + s * 0.22, c.y + s * 0.24)], st);
+            p.line_segment([pos2(c.x + s * 0.22, c.y + s * 0.24), pos2(c.x + s * 0.42, c.y + s * 0.52)], st);
+        }
+        Icon::Fullscreen => {
+            let a = s * 0.72;
+            let b = s * 0.28;
+            // Top-left corner
+            p.line_segment([pos2(c.x - a, c.y - b), pos2(c.x - a, c.y - a)], st);
+            p.line_segment([pos2(c.x - a, c.y - a), pos2(c.x - b, c.y - a)], st);
+            // Top-right corner
+            p.line_segment([pos2(c.x + b, c.y - a), pos2(c.x + a, c.y - a)], st);
+            p.line_segment([pos2(c.x + a, c.y - a), pos2(c.x + a, c.y - b)], st);
+            // Bottom-left corner
+            p.line_segment([pos2(c.x - a, c.y + b), pos2(c.x - a, c.y + a)], st);
+            p.line_segment([pos2(c.x - a, c.y + a), pos2(c.x - b, c.y + a)], st);
+            // Bottom-right corner
+            p.line_segment([pos2(c.x + b, c.y + a), pos2(c.x + a, c.y + a)], st);
+            p.line_segment([pos2(c.x + a, c.y + a), pos2(c.x + a, c.y + b)], st);
+        }
+        Icon::FullscreenExit => {
+            let a = s * 0.72;
+            let b = s * 0.26;
+            // Top-left inward corner
+            p.line_segment([pos2(c.x - a, c.y - b), pos2(c.x - b, c.y - b)], st);
+            p.line_segment([pos2(c.x - b, c.y - b), pos2(c.x - b, c.y - a)], st);
+            // Top-right inward corner
+            p.line_segment([pos2(c.x + b, c.y - a), pos2(c.x + b, c.y - b)], st);
+            p.line_segment([pos2(c.x + b, c.y - b), pos2(c.x + a, c.y - b)], st);
+            // Bottom-left inward corner
+            p.line_segment([pos2(c.x - a, c.y + b), pos2(c.x - b, c.y + b)], st);
+            p.line_segment([pos2(c.x - b, c.y + b), pos2(c.x - b, c.y + a)], st);
+            // Bottom-right inward corner
+            p.line_segment([pos2(c.x + b, c.y + a), pos2(c.x + b, c.y + b)], st);
+            p.line_segment([pos2(c.x + b, c.y + b), pos2(c.x + a, c.y + b)], st);
         }
     }
 }

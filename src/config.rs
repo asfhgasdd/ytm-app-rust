@@ -1,4 +1,4 @@
-use crate::model::{AccountInfo, AudioQuality, RepeatMode, Track};
+use crate::model::{AccountInfo, AudioQuality, RepeatMode, Track, VideoQuality};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -208,6 +208,7 @@ pub struct AppSettings {
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
     pub audio_quality: AudioQuality,
+    pub video_quality: VideoQuality,
     pub normalize_loudness: bool,
     pub auto_radio: bool,
     pub prefer_m4a_downloads: bool,
@@ -256,6 +257,7 @@ impl Default for AppSettings {
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             audio_quality: AudioQuality::High,
+            video_quality: VideoQuality::Auto,
             normalize_loudness: true,
             auto_radio: true,
             prefer_m4a_downloads: true,

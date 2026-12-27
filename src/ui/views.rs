@@ -4,8 +4,9 @@ use crate::config::{
 use crate::hotkeys::HotkeyRegistrationReport;
 use crate::images::ImageCache;
 use crate::model::{
-    AudioQuality, LibraryData, MoodChip, PlaylistDetail, RankTrend, SearchFilter, SearchResults,
-    Shelf, ShelfItem, ShelfItemKind, ShelfLayout, Track, TrackLyrics,
+    ArtistDetail, AudioQuality, LibraryData, MoodChip, PlaylistDetail, RankTrend, SearchFilter,
+    SearchResults, Shelf, ShelfItem, ShelfItemKind, ShelfLayout, Track, TrackLyrics, TrackRelated,
+    VideoQuality,
 };
 use crate::offline::{format_bytes, OfflineManager};
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, paint_share_brand_icon, Icon};
@@ -26,6 +27,7 @@ pub enum NavTab {
     Downloads,
     Search,
     Playlist,
+    Artist,
     Settings,
 }
 
@@ -70,6 +72,7 @@ pub enum DownloadsSubTab {
 pub enum PlayerOverlayTab {
     UpNext,
     Lyrics,
+    Related,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +115,29 @@ impl PlaylistSort {
 pub enum UiIntent {
     PlayTrack { track: Track, start_radio: bool },
     PlayList { tracks: Vec<Track>, start_index: usize, shuffle: bool },
+    PlayNextTrack(Track),
     AddToQueue(Track),
+    StartTrackMix(Track),
+    ToggleLikeTrack(Track),
+    ToggleDislikeTrack(Track),
+    OpenTrackMenu { track: Track, anchor: egui::Pos2 },
+    OpenSaveToPlaylist(Vec<Track>),
+    AddTracksToPlaylist {
+        browse_id: String,
+        playlist_title: String,
+        tracks: Vec<Track>,
+    },
+    OpenCreatePlaylistModal,
+    CreatePlaylist {
+        title: String,
+        description: String,
+        privacy: String,
+    },
+    ToggleSubscribeArtist {
+        channel_id: String,
+        subscribe: bool,
+    },
+    ShareTrack(Track),
     DownloadTrack(Track),
     DownloadMany(Vec<Track>),
     DownloadPlaylist(PlaylistDetail),
@@ -153,7 +178,13 @@ pub enum UiIntent {
     JumpQueue(usize),
     ClearQueue,
     SeekTo(f64),
+    TogglePlayPause,
+    SetVideoMode(bool),
+    ToggleVideoFullscreen,
+    SetVideoQuality(VideoQuality),
+    OpenVideoPlayer(Track),
     RefreshLyrics,
+    RefreshRelated,
     StartGoogleSignIn,
     CancelGoogleSignIn,
     SignOut,
@@ -224,10 +255,23 @@ pub struct ViewCtx<'a> {
     pub library_sort_menu_open: &'a mut bool,
     pub playlist_loading: bool,
     pub playlist_detail: Option<&'a PlaylistDetail>,
+    pub artist_loading: bool,
+    pub artist_detail: Option<&'a ArtistDetail>,
+    pub artist_bio_expanded: &'a mut bool,
     pub settings_subtab: &'a mut SettingsSubTab,
     pub player_overlay_tab: &'a mut PlayerOverlayTab,
     pub lyrics_loading: bool,
     pub current_lyrics: Option<&'a TrackLyrics>,
+    pub related_loading: bool,
+    pub current_related: Option<&'a TrackRelated>,
+    pub video_mode: bool,
+    pub video_loading: bool,
+    pub video_texture: Option<&'a egui::TextureHandle>,
+    pub video_active_info: Option<&'a crate::video::ActiveVideoInfo>,
+    pub video_available_heights: &'a [u32],
+    pub video_quality_menu_open: &'a mut bool,
+    pub is_playing: bool,
+    pub queue_source_label: &'a str,
     pub playback_pos_secs: f64,
     pub backdrop_total_h: f32,
 }
@@ -355,10 +399,14 @@ fn render_ytm_shelf_item(
             if art_resp.clicked() || title_resp.clicked() {
                 match &item.kind {
                     ShelfItemKind::Track(track) => {
-                        intents.push(UiIntent::PlayTrack {
-                            track: track.clone(),
-                            start_radio: true,
-                        });
+                        if item.is_widescreen {
+                            intents.push(UiIntent::OpenVideoPlayer(track.clone()));
+                        } else {
+                            intents.push(UiIntent::PlayTrack {
+                                track: track.clone(),
+                                start_radio: true,
+                            });
+                        }
                     }
                     ShelfItemKind::Playlist { browse_id, .. }
                     | ShelfItemKind::Album { browse_id }
@@ -590,11 +638,16 @@ fn render_ytm_compact_column(
                     ui.set_width(col_w - 12.0);
                     ui.horizontal(|ui| {
                         let tex = images.get_or_load_row(None, item.thumbnail_url.as_deref());
-                        let art_resp = draw_thumb(ui, tex.as_ref(), Vec2::splat(48.0), 6, accent, false);
-                        if row_hovered {
+                        let thumb_round = if item.is_circle || matches!(item.kind, ShelfItemKind::Artist { .. }) {
+                            24
+                        } else {
+                            6
+                        };
+                        let art_resp = draw_thumb(ui, tex.as_ref(), Vec2::splat(48.0), thumb_round, accent, false);
+                        if row_hovered && matches!(item.kind, ShelfItemKind::Track(_)) {
                             ui.painter().rect_filled(
                                 art_resp.rect,
-                                CornerRadius::same(6),
+                                CornerRadius::same(thumb_round),
                                 Color32::from_rgba_premultiplied(0, 0, 0, 125),
                             );
                             paint_icon(ui.painter(), art_resp.rect.center(), 18.0, Icon::Play, Color32::WHITE);
@@ -717,31 +770,33 @@ fn render_ytm_compact_column(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if row_hovered {
                                 if let ShelfItemKind::Track(track) = &item.kind {
-                                    if icon_button(
+                                    let more_r = icon_button(
                                         ui,
-                                        Icon::Downloads,
+                                        Icon::MoreVert,
                                         14.0,
                                         26.0,
                                         TEXT_SECONDARY,
                                         Color32::WHITE,
-                                        "Download",
-                                    )
-                                    .clicked()
-                                    {
-                                        intents.push(UiIntent::DownloadTrack(track.clone()));
+                                        "Action menu",
+                                    );
+                                    if more_r.clicked() {
+                                        intents.push(UiIntent::OpenTrackMenu {
+                                            track: track.clone(),
+                                            anchor: more_r.rect.left_bottom(),
+                                        });
                                     }
                                     if icon_button(
                                         ui,
-                                        Icon::QueueAdd,
-                                        14.0,
+                                        Icon::ThumbUp,
+                                        13.0,
                                         26.0,
                                         TEXT_SECONDARY,
                                         Color32::WHITE,
-                                        "Add to queue",
+                                        "Like",
                                     )
                                     .clicked()
                                     {
-                                        intents.push(UiIntent::AddToQueue(track.clone()));
+                                        intents.push(UiIntent::ToggleLikeTrack(track.clone()));
                                     }
                                 }
                             } else if item.rank.is_none() {
@@ -1071,6 +1126,12 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
                                 shuffle: false,
                             }),
                             TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
+                            TrackRowAction::Like => intents.push(UiIntent::ToggleLikeTrack(track.clone())),
+                            TrackRowAction::Dislike => intents.push(UiIntent::ToggleDislikeTrack(track.clone())),
+                            TrackRowAction::OpenMenu(anchor) => intents.push(UiIntent::OpenTrackMenu {
+                                track: track.clone(),
+                                anchor,
+                            }),
                             _ => {}
                         }
                     }
@@ -1286,22 +1347,25 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         return;
     }
 
-    // Category filter chips (exact desktop YTM `8px` rounded chips)
-    ui.horizontal(|ui| {
+    // Category filter chips (exact desktop YTM toggleable `8px` rounded chips)
+    ui.horizontal_wrapped(|ui| {
         for filter in [
-            SearchFilter::All,
             SearchFilter::Songs,
             SearchFilter::Videos,
             SearchFilter::Albums,
             SearchFilter::Playlists,
+            SearchFilter::Artists,
+            SearchFilter::Profiles,
+            SearchFilter::Podcasts,
         ] {
             let selected = *v.search_filter == filter;
             if ytm_filter_chip(ui, filter.label(), selected).clicked() {
-                *v.search_filter = filter;
+                let next_filter = if selected { SearchFilter::All } else { filter };
+                *v.search_filter = next_filter;
                 if !v.search_input.trim().is_empty() {
                     intents.push(UiIntent::RunSearch {
                         query: v.search_input.trim().to_string(),
-                        filter,
+                        filter: next_filter,
                     });
                 }
             }
@@ -1497,10 +1561,30 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
                         }),
                         TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
                         TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                        TrackRowAction::Like => intents.push(UiIntent::ToggleLikeTrack(track.clone())),
+                        TrackRowAction::Dislike => intents.push(UiIntent::ToggleDislikeTrack(track.clone())),
+                        TrackRowAction::OpenMenu(anchor) => intents.push(UiIntent::OpenTrackMenu {
+                            track: track.clone(),
+                            anchor,
+                        }),
                         TrackRowAction::DeleteOffline => {}
                     }
                 }
             }
+            ui.add_space(22.0);
+        }
+
+        if !results.artists.is_empty() {
+            ui.label(RichText::new("Artists").size(20.0).strong());
+            ui.add_space(10.0);
+            ScrollArea::horizontal().id_salt("search_artists").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for item in &results.artists {
+                        render_ytm_shelf_item(ui, item, accent, v.images, intents);
+                        ui.add_space(16.0);
+                    }
+                });
+            });
             ui.add_space(22.0);
         }
 
@@ -1533,6 +1617,7 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
 
         if results.top_result.is_none()
             && results.tracks.is_empty()
+            && results.artists.is_empty()
             && results.albums.is_empty()
             && results.playlists.is_empty()
         {
@@ -2185,6 +2270,18 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                                 TrackRowAction::Download => {
                                     intents.push(UiIntent::DownloadTrack(track.clone()))
                                 }
+                                TrackRowAction::Like => {
+                                    intents.push(UiIntent::ToggleLikeTrack(track.clone()))
+                                }
+                                TrackRowAction::Dislike => {
+                                    intents.push(UiIntent::ToggleDislikeTrack(track.clone()))
+                                }
+                                TrackRowAction::OpenMenu(anchor) => {
+                                    intents.push(UiIntent::OpenTrackMenu {
+                                        track: track.clone(),
+                                        anchor,
+                                    })
+                                }
                                 TrackRowAction::DeleteOffline => {}
                             }
                         }
@@ -2235,6 +2332,18 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                                 }
                                 TrackRowAction::Download => {
                                     intents.push(UiIntent::DownloadTrack(track.clone()))
+                                }
+                                TrackRowAction::Like => {
+                                    intents.push(UiIntent::ToggleLikeTrack(track.clone()))
+                                }
+                                TrackRowAction::Dislike => {
+                                    intents.push(UiIntent::ToggleDislikeTrack(track.clone()))
+                                }
+                                TrackRowAction::OpenMenu(anchor) => {
+                                    intents.push(UiIntent::OpenTrackMenu {
+                                        track: track.clone(),
+                                        anchor,
+                                    })
                                 }
                                 TrackRowAction::DeleteOffline => {}
                             }
@@ -2556,6 +2665,12 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
                             }),
                             TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
                             TrackRowAction::DeleteOffline => intents.push(UiIntent::DeleteOffline(track.video_id.clone())),
+                            TrackRowAction::Like => intents.push(UiIntent::ToggleLikeTrack(track.clone())),
+                            TrackRowAction::Dislike => intents.push(UiIntent::ToggleDislikeTrack(track.clone())),
+                            TrackRowAction::OpenMenu(anchor) => intents.push(UiIntent::OpenTrackMenu {
+                                track: track.clone(),
+                                anchor,
+                            }),
                             TrackRowAction::Download => {}
                         }
                     }
@@ -2636,7 +2751,32 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                         .color(TEXT_PRIMARY),
                 );
 
-                if let Some(ref acct) = v.settings.account_info {
+                if let Some(ref artist_name) = detail.artist_name {
+                    ui.add_space(8.0);
+                    let av_url = detail.artist_avatar_url.as_deref();
+                    let est_w = (if av_url.is_some() { 28.0 } else { 0.0 })
+                        + (artist_name.chars().count() as f32 * 7.4);
+                    ui.horizontal(|ui| {
+                        ui.add_space(((left_col_w - est_w) * 0.5).max(0.0));
+                        if av_url.is_some() {
+                            let av = v.images.get_or_load(None, av_url);
+                            draw_thumb(ui, av.as_ref(), Vec2::splat(20.0), 10, accent, false);
+                        }
+                        let aresp = ui.add(
+                            egui::Label::new(
+                                RichText::new(artist_name).size(13.5).strong().color(TEXT_PRIMARY),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if aresp.clicked() {
+                            if let Some(ref abid) = detail.artist_browse_id {
+                                intents.push(UiIntent::OpenBrowse {
+                                    browse_id: abid.clone(),
+                                });
+                            }
+                        }
+                    });
+                } else if let Some(ref acct) = v.settings.account_info {
                     if detail.subtitle.to_ascii_lowercase().contains("playlist") {
                         ui.add_space(8.0);
                         let est_w = 20.0 + 8.0 + (acct.name.chars().count() as f32 * 7.2);
@@ -2658,83 +2798,120 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
 
                 ui.add_space(22.0);
 
-                // Symmetrical 5-button YTM playlist action bar:
-                // [Edit 44px]  [Shuffle 44px]  [BIG WHITE PLAY 60px]  [Share 44px]  [More ⋮ 44px]
-                // All 5 circles share the exact same vertical midline and symmetric horizontal spacing!
+                // Authentic desktop YTM action bar:
+                // - Album:    [Download 44px]  [BIG WHITE PLAY 60px]  [More ⋮ 44px]
+                // - Playlist: [Edit 44px]  [Shuffle 44px]  [BIG WHITE PLAY 60px]  [Share 44px]  [More ⋮ 44px]
                 let mut more_btn_rect: Option<egui::Rect> = None;
-                let total_btn_w = 44.0 + 12.0 + 44.0 + 14.0 + 60.0 + 14.0 + 44.0 + 12.0 + 44.0;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_col_w.max(total_btn_w), 60.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let side_pad = ((left_col_w - total_btn_w) * 0.5).max(0.0);
-                        ui.add_space(side_pad);
+                if detail.is_album {
+                    let total_btn_w = 44.0 + 16.0 + 60.0 + 16.0 + 44.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_col_w.max(total_btn_w), 60.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let side_pad = ((left_col_w - total_btn_w) * 0.5).max(0.0);
+                            ui.add_space(side_pad);
 
-                        // 1. Edit playlist (pencil) -> opens authentic desktop YTM Edit dialog
-                        if ytm_circle_action_btn(ui, Icon::Edit, 17.0, 44.0, false, "Edit playlist").clicked() {
-                            *v.playlist_menu_open = false;
-                            *v.playlist_share_open = false;
-                            *v.playlist_edit_tab = 0;
-                            *v.playlist_edit_title = detail.title.clone();
-                            *v.playlist_edit_desc = detail.description.clone().unwrap_or_default();
-                            let sub_l = detail.subtitle.to_ascii_lowercase();
-                            *v.playlist_edit_privacy = if sub_l.contains("private") {
-                                "Private".to_string()
-                            } else if sub_l.contains("public") {
-                                "Public".to_string()
-                            } else {
-                                "Unlisted".to_string()
-                            };
-                            *v.playlist_privacy_menu_open = false;
-                            *v.playlist_voting_menu_open = false;
-                            *v.playlist_edit_open = true;
-                        }
-                        ui.add_space(12.0);
-
-                        // 2. Shuffle
-                        if ytm_circle_action_btn(ui, Icon::Shuffle, 17.0, 44.0, false, "Shuffle").clicked() {
-                            *v.playlist_menu_open = false;
-                            if !detail.tracks.is_empty() {
-                                intents.push(UiIntent::PlayList {
-                                    tracks: detail.tracks.clone(),
-                                    start_index: 0,
-                                    shuffle: true,
-                                });
+                            if ytm_circle_action_btn(ui, Icon::Downloads, 17.0, 44.0, false, "Download album").clicked() {
+                                *v.playlist_menu_open = false;
+                                intents.push(UiIntent::DownloadPlaylist(detail.clone()));
                             }
-                        }
-                        ui.add_space(14.0);
+                            ui.add_space(16.0);
 
-                        // 3. Centerpiece Big White Circular Play button (60px)
-                        if ytm_circle_action_btn(ui, Icon::Play, 24.0, 60.0, true, "Play").clicked() {
-                            *v.playlist_menu_open = false;
-                            if !detail.tracks.is_empty() {
-                                intents.push(UiIntent::PlayList {
-                                    tracks: detail.tracks.clone(),
-                                    start_index: 0,
-                                    shuffle: false,
-                                });
+                            if ytm_circle_action_btn(ui, Icon::Play, 24.0, 60.0, true, "Play").clicked() {
+                                *v.playlist_menu_open = false;
+                                if !detail.tracks.is_empty() {
+                                    intents.push(UiIntent::PlayList {
+                                        tracks: detail.tracks.clone(),
+                                        start_index: 0,
+                                        shuffle: false,
+                                    });
+                                }
                             }
-                        }
-                        ui.add_space(14.0);
+                            ui.add_space(16.0);
 
-                        // 4. Share -> opens authentic desktop YTM Share dialog!
-                        if ytm_circle_action_btn(ui, Icon::Share, 17.0, 44.0, false, "Share").clicked() {
-                            *v.playlist_menu_open = false;
-                            *v.playlist_edit_open = false;
-                            *v.playlist_share_open = true;
-                        }
-                        ui.add_space(12.0);
+                            let more_resp = ytm_circle_action_btn(ui, Icon::MoreVert, 17.0, 44.0, false, "More options");
+                            more_btn_rect = Some(more_resp.rect);
+                            if more_resp.clicked() {
+                                *v.playlist_menu_open = !*v.playlist_menu_open;
+                            }
+                        },
+                    );
+                } else {
+                    let total_btn_w = 44.0 + 12.0 + 44.0 + 14.0 + 60.0 + 14.0 + 44.0 + 12.0 + 44.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_col_w.max(total_btn_w), 60.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let side_pad = ((left_col_w - total_btn_w) * 0.5).max(0.0);
+                            ui.add_space(side_pad);
 
-                        // 5. More options (⋮) -> opens the exact 9-item YTM popup menu UPWARD above `⋮`!
-                        let more_resp =
-                            ytm_circle_action_btn(ui, Icon::MoreVert, 17.0, 44.0, false, "More options");
-                        more_btn_rect = Some(more_resp.rect);
-                        if more_resp.clicked() {
-                            *v.playlist_menu_open = !*v.playlist_menu_open;
-                        }
-                    },
-                );
+                            // 1. Edit playlist (pencil) -> opens authentic desktop YTM Edit dialog
+                            if ytm_circle_action_btn(ui, Icon::Edit, 17.0, 44.0, false, "Edit playlist").clicked() {
+                                *v.playlist_menu_open = false;
+                                *v.playlist_share_open = false;
+                                *v.playlist_edit_tab = 0;
+                                *v.playlist_edit_title = detail.title.clone();
+                                *v.playlist_edit_desc = detail.description.clone().unwrap_or_default();
+                                let sub_l = detail.subtitle.to_ascii_lowercase();
+                                *v.playlist_edit_privacy = if sub_l.contains("private") {
+                                    "Private".to_string()
+                                } else if sub_l.contains("public") {
+                                    "Public".to_string()
+                                } else {
+                                    "Unlisted".to_string()
+                                };
+                                *v.playlist_privacy_menu_open = false;
+                                *v.playlist_voting_menu_open = false;
+                                *v.playlist_edit_open = true;
+                            }
+                            ui.add_space(12.0);
+
+                            // 2. Shuffle
+                            if ytm_circle_action_btn(ui, Icon::Shuffle, 17.0, 44.0, false, "Shuffle").clicked() {
+                                *v.playlist_menu_open = false;
+                                if !detail.tracks.is_empty() {
+                                    intents.push(UiIntent::PlayList {
+                                        tracks: detail.tracks.clone(),
+                                        start_index: 0,
+                                        shuffle: true,
+                                    });
+                                }
+                            }
+                            ui.add_space(14.0);
+
+                            // 3. Centerpiece Big White Circular Play button (60px)
+                            if ytm_circle_action_btn(ui, Icon::Play, 24.0, 60.0, true, "Play").clicked() {
+                                *v.playlist_menu_open = false;
+                                if !detail.tracks.is_empty() {
+                                    intents.push(UiIntent::PlayList {
+                                        tracks: detail.tracks.clone(),
+                                        start_index: 0,
+                                        shuffle: false,
+                                    });
+                                }
+                            }
+                            ui.add_space(14.0);
+
+                            // 4. Share -> opens authentic desktop YTM Share dialog!
+                            if ytm_circle_action_btn(ui, Icon::Share, 17.0, 44.0, false, "Share").clicked() {
+                                *v.playlist_menu_open = false;
+                                *v.playlist_edit_open = false;
+                                *v.playlist_share_open = true;
+                            }
+                            ui.add_space(12.0);
+
+                            // 5. More options (⋮) -> opens the exact 9-item YTM popup menu UPWARD above `⋮`!
+                            let more_resp =
+                                ytm_circle_action_btn(ui, Icon::MoreVert, 17.0, 44.0, false, "More options");
+                            more_btn_rect = Some(more_resp.rect);
+                            if more_resp.clicked() {
+                                *v.playlist_menu_open = !*v.playlist_menu_open;
+                            }
+                        },
+                    );
+                }
 
                 let playlist_share_url = playlist_url_for_browse_id(&detail.browse_id);
 
@@ -3641,15 +3818,15 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
             ScrollArea::vertical()
                 .id_salt(("playlist_rows", &detail.browse_id))
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, order.len(), |ui, row_range| {
-                    for row_i in row_range {
+                .show(ui, |ui| {
+                    for row_i in 0..order.len() {
                         let track = &detail.tracks[order[row_i]];
                         let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
                         let is_dl = v.offline.is_downloaded(&track.video_id);
                         let dl_st = v.offline.download_status(&track.video_id);
                         if let Some(act) = render_track_row(
                             ui,
-                            None,
+                            if detail.is_album { Some(row_i) } else { None },
                             track,
                             is_cur,
                             is_dl,
@@ -3672,13 +3849,283 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                                 }
                                 TrackRowAction::AddToQueue => intents.push(UiIntent::AddToQueue(track.clone())),
                                 TrackRowAction::Download => intents.push(UiIntent::DownloadTrack(track.clone())),
+                                TrackRowAction::Like => intents.push(UiIntent::ToggleLikeTrack(track.clone())),
+                                TrackRowAction::Dislike => intents.push(UiIntent::ToggleDislikeTrack(track.clone())),
+                                TrackRowAction::OpenMenu(anchor) => intents.push(UiIntent::OpenTrackMenu {
+                                    track: track.clone(),
+                                    anchor,
+                                }),
                                 TrackRowAction::DeleteOffline => {}
                             }
                         }
                     }
+                    if !detail.related_shelves.is_empty() {
+                        ui.add_space(28.0);
+                        render_shelves_list(
+                            ui,
+                            &detail.related_shelves,
+                            "album_related_shelf",
+                            accent,
+                            v.images,
+                            intents,
+                        );
+                    }
+                    let _ = row_h;
                 });
         });
     });
+}
+
+/// Full desktop `music.youtube.com` Artist / Channel page (`UC...` / `MPLA...`):
+/// Hero banner fading into `#030303`, Artist Name, monthly audience, expandable bio,
+/// `Shuffle` + `Mix` + `Subscribe` + `⋮` Share, `Top songs` + `Show all`, and all Artist shelves!
+pub fn render_artist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>) {
+    let accent = accent_color(v.settings.accent);
+
+    if v.artist_loading {
+        ScrollArea::vertical()
+            .id_salt("artist_skel_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                skeleton_rect(ui, Vec2::new(ui.available_width(), 220.0), 14, 0.0);
+                ui.add_space(24.0);
+                render_skeleton_track_rows(ui, 5, v.settings.compact_mode);
+                ui.add_space(20.0);
+                render_skeleton_shelves(ui, 2);
+            });
+        return;
+    }
+
+    let Some(artist) = v.artist_detail else {
+        ui.label(RichText::new("Artist page unavailable").color(TEXT_SECONDARY));
+        return;
+    };
+
+    // Ambient hero backdrop from artist banner/avatar
+    let bd_url = artist.banner_url.as_deref().or(artist.avatar_url.as_deref());
+    if let Some(bd) = v.images.get_blurred_backdrop(None, bd_url) {
+        let full_rect = ui.max_rect();
+        let total_h = v.backdrop_total_h;
+        let bd_rect = egui::Rect::from_min_size(
+            pos2(full_rect.left() - 32.0, full_rect.top() - 20.0),
+            Vec2::new(full_rect.width() + 64.0, (total_h - 64.0).max(240.0)),
+        );
+        paint_blurred_cover_backdrop(ui.painter(), bd_rect, &bd, 64.0 / total_h, 1.0);
+    }
+
+    ScrollArea::vertical()
+        .id_salt(("artist_page_scroll", &artist.browse_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 1. Artist Hero Header
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                if let Some(ref av_url) = artist.avatar_url {
+                    let av = v.images.get_or_load(None, Some(av_url.as_str()));
+                    draw_thumb(ui, av.as_ref(), Vec2::splat(112.0), 56, accent, false);
+                    ui.add_space(20.0);
+                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(&artist.name)
+                            .size(40.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    if !artist.subtitle.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&artist.subtitle).size(14.0).color(TEXT_SECONDARY));
+                    }
+                    if let Some(ref desc) = artist.description {
+                        ui.add_space(8.0);
+                        let shown = if *v.artist_bio_expanded {
+                            desc.clone()
+                        } else {
+                            truncate_str(desc, 190)
+                        };
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((ui.available_width()).min(720.0), 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(shown).size(13.5).color(TEXT_PRIMARY))
+                                        .wrap(),
+                                );
+                            },
+                        );
+                        if desc.chars().count() > 190 {
+                            let toggle_lbl = if *v.artist_bio_expanded { "LESS" } else { "MORE" };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(toggle_lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                *v.artist_bio_expanded = !*v.artist_bio_expanded;
+                            }
+                        }
+                    }
+
+                    ui.add_space(14.0);
+                    // Action pills: Shuffle (white), Mix (white), Subscribe (outlined), Share
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ytm_white_pill_btn(ui, "Shuffle").clicked() {
+                            if !artist.top_songs.is_empty() {
+                                intents.push(UiIntent::PlayList {
+                                    tracks: artist.top_songs.clone(),
+                                    start_index: 0,
+                                    shuffle: true,
+                                });
+                            } else if let Some(ref pid) = artist.shuffle_playlist_id {
+                                intents.push(UiIntent::PlayBrowse {
+                                    browse_id: format!("VL{pid}"),
+                                    shuffle: true,
+                                });
+                            }
+                        }
+
+                        if ytm_white_pill_btn(ui, "Mix").clicked() {
+                            if let Some(ref rid) = artist.radio_playlist_id {
+                                intents.push(UiIntent::StartPlaylistMix {
+                                    browse_id: rid.clone(),
+                                    fallback_seed: artist.top_songs.first().map(|t| t.video_id.clone()),
+                                });
+                            } else if let Some(first) = artist.top_songs.first() {
+                                intents.push(UiIntent::StartTrackMix(first.clone()));
+                            }
+                        }
+
+                        if let Some(ref cid) = artist.channel_id {
+                            let sub_lbl = match (&artist.subscriber_count, artist.subscribed) {
+                                (Some(cnt), true) => format!("Subscribed  {cnt}"),
+                                (Some(cnt), false) => format!("Subscribe  {cnt}"),
+                                (None, true) => "Subscribed".to_string(),
+                                (None, false) => "Subscribe".to_string(),
+                            };
+                            let sub_btn = egui::Button::new(
+                                RichText::new(sub_lbl)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if artist.subscribed { Color32::WHITE } else { Color32::WHITE }),
+                            )
+                            .fill(if artist.subscribed {
+                                Color32::from_rgb(42, 42, 42)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(
+                                1.2_f32,
+                                if artist.subscribed {
+                                    Color32::from_rgb(90, 90, 90)
+                                } else {
+                                    accent
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(112.0, 34.0));
+                            if ui.add(sub_btn).clicked() {
+                                intents.push(UiIntent::ToggleSubscribeArtist {
+                                    channel_id: cid.clone(),
+                                    subscribe: !artist.subscribed,
+                                });
+                            }
+                        }
+
+                        if ytm_circle_action_btn(ui, Icon::Share, 15.0, 36.0, false, "Copy artist link").clicked() {
+                            intents.push(UiIntent::CopyText {
+                                text: format!("https://music.youtube.com/channel/{}", artist.browse_id),
+                                toast: "Artist link copied to clipboard".into(),
+                            });
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(30.0);
+
+            // 2. Top Songs section
+            if !artist.top_songs.is_empty() {
+                ui.label(RichText::new("Top songs").size(24.0).strong().color(TEXT_PRIMARY));
+                ui.add_space(10.0);
+                for (i, track) in artist.top_songs.iter().enumerate() {
+                    let is_cur = v
+                        .current_track
+                        .map(|c| c.video_id == track.video_id)
+                        .unwrap_or(false);
+                    let is_dl = v.offline.is_downloaded(&track.video_id);
+                    let dl_st = v.offline.download_status(&track.video_id);
+                    if let Some(act) = render_track_row(
+                        ui,
+                        None,
+                        track,
+                        is_cur,
+                        is_dl,
+                        dl_st.as_ref(),
+                        v.settings.compact_mode,
+                        v.settings.offline_mode,
+                        false,
+                        accent,
+                        v.images,
+                    ) {
+                        match act {
+                            TrackRowAction::Play => intents.push(UiIntent::PlayList {
+                                tracks: artist.top_songs.clone(),
+                                start_index: i,
+                                shuffle: false,
+                            }),
+                            TrackRowAction::AddToQueue => {
+                                intents.push(UiIntent::AddToQueue(track.clone()))
+                            }
+                            TrackRowAction::Download => {
+                                intents.push(UiIntent::DownloadTrack(track.clone()))
+                            }
+                            TrackRowAction::Like => {
+                                intents.push(UiIntent::ToggleLikeTrack(track.clone()))
+                            }
+                            TrackRowAction::Dislike => {
+                                intents.push(UiIntent::ToggleDislikeTrack(track.clone()))
+                            }
+                            TrackRowAction::OpenMenu(anchor) => {
+                                intents.push(UiIntent::OpenTrackMenu {
+                                    track: track.clone(),
+                                    anchor,
+                                })
+                            }
+                            TrackRowAction::DeleteOffline => {}
+                        }
+                    }
+                }
+                if let Some(ref songs_bid) = artist.top_songs_browse_id {
+                    ui.add_space(10.0);
+                    if ytm_outline_pill_btn(ui, "Show all").clicked() {
+                        intents.push(UiIntent::OpenBrowse {
+                            browse_id: songs_bid.clone(),
+                        });
+                    }
+                }
+                ui.add_space(28.0);
+            }
+
+            // 3. All Artist Shelves (Albums, Singles & EPs, Videos, Live performances, Featured on, Fans might also like)
+            if !artist.shelves.is_empty() {
+                render_shelves_list(
+                    ui,
+                    &artist.shelves,
+                    "artist_shelf",
+                    accent,
+                    v.images,
+                    intents,
+                );
+            }
+        });
 }
 
 /// Sleek YouTube Music Material pill toggle switch (white track when ON, dark muted when OFF).
@@ -3854,40 +4301,310 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
     let left_w = (total_w * 0.52).clamp(280.0, 560.0);
 
     ui.horizontal_top(|ui| {
-        // Left: Large centered album artwork
+        // Left: Desktop `music.youtube.com` `Song | Video` toggle pill + centered Square Art or Live 16:9 Music Video!
         ui.allocate_ui_with_layout(
             Vec2::new(left_w, ui.available_height()),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                ui.add_space(((ui.available_height() - 400.0) * 0.42).max(16.0));
-                let art_sz = (left_w - 64.0).clamp(220.0, 380.0);
-                if let Some(track) = v.current_track {
-                    let tex = v.images.get_or_load_hi_res(
-                        track.local_thumb_path.as_deref(),
-                        track.thumbnail_url.as_deref(),
+                ui.add_space(12.0);
+                // Exact desktop `music.youtube.com` `Song | Video` segmented toggle pill
+                if !v.settings.offline_mode && v.current_track.is_some() {
+                    let pill_w = 136.0_f32;
+                    let pill_h = 34.0_f32;
+                    let (prect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(prect, CornerRadius::same(17), Color32::from_rgb(33, 33, 33));
+                    p.rect_stroke(
+                        prect,
+                        CornerRadius::same(17),
+                        Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)),
+                        egui::StrokeKind::Inside,
                     );
-                    draw_thumb(ui, tex.as_ref(), Vec2::splat(art_sz), 14, accent, false);
-                    ui.add_space(16.0);
-                    ui.label(RichText::new(&track.title).size(20.0).strong().color(TEXT_PRIMARY));
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(track.artist_display()).size(14.0).color(TEXT_SECONDARY));
+                    let song_r = egui::Rect::from_min_max(
+                        prect.min,
+                        pos2(prect.center().x, prect.bottom()),
+                    );
+                    let vid_r = egui::Rect::from_min_max(
+                        pos2(prect.center().x, prect.top()),
+                        prect.max,
+                    );
+                    let song_resp = ui.interact(song_r, ui.id().with("np_mode_song"), Sense::click());
+                    let vid_resp = ui.interact(vid_r, ui.id().with("np_mode_video"), Sense::click());
+                    if !v.video_mode {
+                        p.rect_filled(song_r.shrink(2.0), CornerRadius::same(15), Color32::from_rgb(64, 64, 64));
+                    } else {
+                        p.rect_filled(vid_r.shrink(2.0), CornerRadius::same(15), Color32::from_rgb(64, 64, 64));
+                    }
+                    p.text(
+                        song_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Song",
+                        egui::FontId::proportional(13.0),
+                        if !v.video_mode { Color32::WHITE } else { TEXT_SECONDARY },
+                    );
+                    p.text(
+                        vid_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Video",
+                        egui::FontId::proportional(13.0),
+                        if v.video_mode { Color32::WHITE } else { TEXT_SECONDARY },
+                    );
+                    if song_resp.clicked() && v.video_mode {
+                        intents.push(UiIntent::SetVideoMode(false));
+                    }
+                    if vid_resp.clicked() && !v.video_mode {
+                        intents.push(UiIntent::SetVideoMode(true));
+                    }
+                }
+
+                if v.video_mode && !v.settings.offline_mode {
+                    let vid_w = (left_w - 16.0).clamp(320.0, 820.0);
+                    let vid_h = (vid_w * 9.0 / 16.0).round();
+                    ui.add_space(((ui.available_height() - vid_h - 60.0) * 0.42).max(16.0));
+                    let (vrect, vresp) = ui.allocate_exact_size(Vec2::new(vid_w, vid_h), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(vrect, CornerRadius::same(8), Color32::BLACK);
+
+                    if let Some(tex) = v.video_texture {
+                        p.image(
+                            tex.id(),
+                            vrect,
+                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if let Some(track) = v.current_track {
+                        // Show crisp 16:9 poster frame while pure-Rust H.264 stream buffers
+                        if let Some(poster) = v.images.get_or_load_wide(
+                            track.local_thumb_path.as_deref(),
+                            track.thumbnail_url.as_deref(),
+                        ) {
+                            p.image(
+                                poster.id(),
+                                vrect,
+                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        if v.video_loading {
+                            p.rect_filled(
+                                vrect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_premultiplied(0, 0, 0, 90),
+                            );
+                            let bar_rect = egui::Rect::from_min_size(
+                                pos2(vrect.left(), vrect.bottom() - 3.0),
+                                Vec2::new(vrect.width(), 3.0),
+                            );
+                            let t = (ui.ctx().input(|i| i.time) as f32 * 1.4).fract();
+                            let seg_w = vrect.width() * 0.35;
+                            let seg_x = vrect.left() + t * (vrect.width() + seg_w) - seg_w;
+                            let clipped = egui::Rect::from_min_max(
+                                pos2(seg_x.max(bar_rect.left()), bar_rect.top()),
+                                pos2((seg_x + seg_w).min(bar_rect.right()), bar_rect.bottom()),
+                            );
+                            if clipped.width() > 1.0 {
+                                p.rect_filled(clipped, CornerRadius::ZERO, accent);
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if vresp.double_clicked() {
+                        intents.push(UiIntent::ToggleVideoFullscreen);
+                    } else if vresp.clicked() {
+                        intents.push(UiIntent::TogglePlayPause);
+                    }
+
+                    // YouTube-style hover overlay on the 16:9 video canvas (Play/Pause, Quality badge + selector, Fullscreen!)
+                    let pointer_in_video = ui.ctx().input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .map(|pt| vrect.contains(pt))
+                            .unwrap_or(false)
+                    });
+                    if pointer_in_video || *v.video_quality_menu_open || !v.is_playing {
+                        let bar_h = 44.0_f32;
+                        let bar_rect = egui::Rect::from_min_max(
+                            pos2(vrect.left(), vrect.bottom() - bar_h),
+                            vrect.max,
+                        );
+                        p.rect_filled(
+                            bar_rect,
+                            CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 8,
+                                se: 8,
+                            },
+                            Color32::from_rgba_premultiplied(0, 0, 0, 175),
+                        );
+
+                        // Left: Play/Pause button
+                        let pp_rect = egui::Rect::from_center_size(
+                            pos2(bar_rect.left() + 24.0, bar_rect.center().y),
+                            Vec2::splat(32.0),
+                        );
+                        let pp_resp = ui.interact(pp_rect, ui.id().with("vid_ov_pp"), Sense::click());
+                        if pp_resp.hovered() {
+                            p.circle_filled(pp_rect.center(), 15.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+                        }
+                        paint_icon(
+                            p,
+                            pp_rect.center(),
+                            15.0,
+                            if v.is_playing { Icon::Pause } else { Icon::Play },
+                            Color32::WHITE,
+                        );
+                        if pp_resp.clicked() {
+                            intents.push(UiIntent::TogglePlayPause);
+                        }
+
+                        // Right: Fullscreen button
+                        let fs_rect = egui::Rect::from_center_size(
+                            pos2(bar_rect.right() - 24.0, bar_rect.center().y),
+                            Vec2::splat(32.0),
+                        );
+                        let fs_resp = ui
+                            .interact(fs_rect, ui.id().with("vid_ov_fs"), Sense::click())
+                            .on_hover_text("Fullscreen (F)");
+                        if fs_resp.hovered() {
+                            p.circle_filled(fs_rect.center(), 15.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+                        }
+                        paint_icon(p, fs_rect.center(), 15.0, Icon::Fullscreen, Color32::WHITE);
+                        if fs_resp.clicked() {
+                            *v.video_quality_menu_open = false;
+                            intents.push(UiIntent::ToggleVideoFullscreen);
+                        }
+
+                        // Quality badge pill right next to Fullscreen button (e.g. `4K`, `1440p`, `1080p`, `720p`)
+                        let badge_label = v
+                            .video_active_info
+                            .map(|info| info.badge.clone())
+                            .unwrap_or_else(|| VideoQuality::short_badge(v.settings.video_quality.max_height()));
+                        let q_rect = egui::Rect::from_center_size(
+                            pos2(fs_rect.left() - 34.0, bar_rect.center().y),
+                            Vec2::new(54.0, 24.0),
+                        );
+                        let q_resp = ui
+                            .interact(q_rect, ui.id().with("vid_ov_qual"), Sense::click())
+                            .on_hover_text("Video quality (up to 4K)");
+                        p.rect_filled(
+                            q_rect,
+                            CornerRadius::same(12),
+                            if q_resp.hovered() || *v.video_quality_menu_open {
+                                Color32::from_rgb(56, 56, 56)
+                            } else {
+                                Color32::from_rgb(34, 34, 34)
+                            },
+                        );
+                        p.rect_stroke(
+                            q_rect,
+                            CornerRadius::same(12),
+                            Stroke::new(1.0_f32, Color32::from_rgb(88, 88, 88)),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.text(
+                            q_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &badge_label,
+                            egui::FontId::proportional(11.5),
+                            Color32::WHITE,
+                        );
+                        if q_resp.clicked() {
+                            *v.video_quality_menu_open = !*v.video_quality_menu_open;
+                        }
+
+                        if *v.video_quality_menu_open {
+                            let ctx = ui.ctx().clone();
+                            let menu_w = 164.0_f32;
+                            let menu_x = (q_rect.right() - menu_w).max(12.0);
+                            let menu_y = (q_rect.top() - 208.0).max(68.0);
+                            let area = egui::Area::new(egui::Id::new("ytm_video_quality_popup"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(pos2(menu_x, menu_y))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(28, 28, 28))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(6, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(menu_w - 12.0);
+                                            for q in [
+                                                VideoQuality::Auto,
+                                                VideoQuality::Uhd2160p,
+                                                VideoQuality::Qhd1440p,
+                                                VideoQuality::Fhd1080p,
+                                                VideoQuality::Hd720p,
+                                                VideoQuality::Sd480p,
+                                            ] {
+                                                let available = q == VideoQuality::Auto
+                                                    || v.video_available_heights.is_empty()
+                                                    || v.video_available_heights.iter().any(|&h| h >= q.max_height().saturating_sub(80));
+                                                if !available {
+                                                    continue;
+                                                }
+                                                let sel = v.settings.video_quality == q;
+                                                let row = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(if sel {
+                                                            format!("✓  {}", q.label())
+                                                        } else {
+                                                            format!("    {}", q.label())
+                                                        })
+                                                        .size(12.5)
+                                                        .color(if sel { Color32::WHITE } else { TEXT_SECONDARY }),
+                                                    )
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .min_size(Vec2::new(menu_w - 16.0, 28.0)),
+                                                );
+                                                if row.clicked() {
+                                                    *v.video_quality_menu_open = false;
+                                                    intents.push(UiIntent::SetVideoQuality(q));
+                                                }
+                                            }
+                                        });
+                                });
+                            if ctx.input(|i| i.pointer.any_pressed()) {
+                                if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    if !q_rect.contains(pt) && !area.response.rect.contains(pt) {
+                                        *v.video_quality_menu_open = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    draw_thumb(ui, None, Vec2::splat(art_sz), 14, accent, false);
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("No song playing").size(16.0).color(TEXT_MUTED));
+                    let art_sz = (left_w - 64.0).clamp(220.0, 380.0);
+                    ui.add_space(((ui.available_height() - art_sz - 76.0) * 0.40).max(16.0));
+                    if let Some(track) = v.current_track {
+                        let tex = v.images.get_or_load_hi_res(
+                            track.local_thumb_path.as_deref(),
+                            track.thumbnail_url.as_deref(),
+                        );
+                        draw_thumb(ui, tex.as_ref(), Vec2::splat(art_sz), 14, accent, false);
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(&track.title).size(20.0).strong().color(TEXT_PRIMARY));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(track.artist_display()).size(14.0).color(TEXT_SECONDARY));
+                    } else {
+                        draw_thumb(ui, None, Vec2::splat(art_sz), 14, accent, false);
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("No song playing").size(16.0).color(TEXT_MUTED));
+                    }
                 }
             },
         );
 
         ui.add_space(20.0);
 
-        // Right: UP NEXT | LYRICS tabbed panel (exact desktop music.youtube.com header!)
+        // Right: UP NEXT | LYRICS | RELATED tabbed panel (exact desktop music.youtube.com!)
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (tab, label, tab_w) in [
                     (PlayerOverlayTab::UpNext, "UP NEXT", 84.0_f32),
                     (PlayerOverlayTab::Lyrics, "LYRICS", 76.0_f32),
+                    (PlayerOverlayTab::Related, "RELATED", 84.0_f32),
                 ] {
                     let active = *v.player_overlay_tab == tab;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 32.0), Sense::click());
@@ -3915,20 +4632,11 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                         *v.player_overlay_tab = tab;
                         if tab == PlayerOverlayTab::Lyrics {
                             intents.push(UiIntent::RefreshLyrics);
+                        } else if tab == PlayerOverlayTab::Related {
+                            intents.push(UiIntent::RefreshRelated);
                         }
                     }
-                    ui.add_space(12.0);
-                }
-
-                if *v.player_overlay_tab == PlayerOverlayTab::UpNext {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !v.queue.is_empty() && ui.small_button("Clear").clicked() {
-                            intents.push(UiIntent::ClearQueue);
-                        }
-                        if ui.checkbox(&mut v.settings.auto_radio, "Autoplay").changed() {
-                            intents.push(UiIntent::SettingsChanged);
-                        }
-                    });
+                    ui.add_space(10.0);
                 }
             });
             ui.painter().line_segment(
@@ -3939,6 +4647,70 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                 Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 44)),
             );
             ui.add_space(10.0);
+
+            if *v.player_overlay_tab == PlayerOverlayTab::Related {
+                if v.current_track.is_none() {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Play a song to view related music").size(15.0).color(TEXT_MUTED));
+                    return;
+                }
+                if v.related_loading {
+                    ScrollArea::vertical()
+                        .id_salt("ytm_related_skel_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            render_skeleton_shelves(ui, 2);
+                        });
+                    return;
+                }
+                let Some(rel) = v.current_related else {
+                    ui.add_space(24.0);
+                    let msg = if v.settings.offline_mode {
+                        "Related tracks are unavailable while offline"
+                    } else {
+                        "No related recommendations available for this song"
+                    };
+                    ui.label(RichText::new(msg).size(15.0).color(TEXT_SECONDARY));
+                    return;
+                };
+
+                ScrollArea::vertical()
+                    .id_salt(("ytm_related_scroll", &rel.video_id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_shelves_list(
+                            ui,
+                            &rel.shelves,
+                            "related_shelf",
+                            accent,
+                            v.images,
+                            intents,
+                        );
+                        if let Some(ref desc) = rel.about_description {
+                            ui.label(
+                                RichText::new(
+                                    rel.about_title.as_deref().unwrap_or("About the artist"),
+                                )
+                                .size(22.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(desc).size(13.5).color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                            if let Some(ref src) = rel.about_source {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(src).size(12.0).color(TEXT_MUTED));
+                            }
+                            ui.add_space(20.0);
+                        }
+                    });
+                return;
+            }
 
             if *v.player_overlay_tab == PlayerOverlayTab::Lyrics {
                 let Some(track) = v.current_track else {
@@ -4029,6 +4801,39 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                     });
                 return;
             }
+
+            // UP NEXT header: `Playing from` + source label on left, white `Save` pill + Autoplay + Clear on right!
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Playing from").size(12.0).color(TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(v.queue_source_label)
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !v.queue.is_empty() && !v.settings.offline_mode {
+                        let save_btn = egui::Button::new(
+                            RichText::new("≡+  Save").size(12.5).strong().color(Color32::BLACK),
+                        )
+                        .fill(Color32::WHITE)
+                        .corner_radius(CornerRadius::same(16))
+                        .min_size(Vec2::new(72.0, 30.0));
+                        if ui.add(save_btn).clicked() {
+                            intents.push(UiIntent::OpenSaveToPlaylist(v.queue.to_vec()));
+                        }
+                    }
+                    if !v.queue.is_empty() && ui.small_button("Clear").clicked() {
+                        intents.push(UiIntent::ClearQueue);
+                    }
+                    if ui.checkbox(&mut v.settings.auto_radio, "Autoplay").changed() {
+                        intents.push(UiIntent::SettingsChanged);
+                    }
+                });
+            });
+            ui.add_space(8.0);
 
             if v.queue.is_empty() {
                 ui.label(RichText::new("Queue is empty").color(TEXT_MUTED));
@@ -4262,6 +5067,26 @@ pub fn render_settings(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
                                 for q in [AudioQuality::High, AudioQuality::Medium, AudioQuality::Low] {
                                     if ui.selectable_value(&mut v.settings.audio_quality, q, q.label()).changed() {
                                         intents.push(UiIntent::SettingsChanged);
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Video quality:");
+                        egui::ComboBox::from_id_salt("video_quality")
+                            .selected_text(v.settings.video_quality.label())
+                            .show_ui(ui, |ui| {
+                                for q in [
+                                    VideoQuality::Auto,
+                                    VideoQuality::Uhd2160p,
+                                    VideoQuality::Qhd1440p,
+                                    VideoQuality::Fhd1080p,
+                                    VideoQuality::Hd720p,
+                                    VideoQuality::Sd480p,
+                                ] {
+                                    if ui.selectable_value(&mut v.settings.video_quality, q, q.label()).changed() {
+                                        intents.push(UiIntent::SetVideoQuality(q));
                                     }
                                 }
                             });
@@ -4683,27 +5508,30 @@ pub fn sidebar_nav_item(
     resp
 }
 
-/// Sidebar playlist shortcut item (exact YTM left sidebar playlist list).
+/// Sidebar playlist shortcut item (exact YTM left sidebar playlist list with hover white circular Play button!).
+/// Returns `(row_clicked, play_button_clicked)`.
 pub fn sidebar_playlist_item(
     ui: &mut Ui,
     title: &str,
     subtitle: &str,
     active: bool,
-) -> egui::Response {
+) -> (bool, bool) {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::click());
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
     let bg = if active {
         Color32::from_rgb(29, 29, 29)
-    } else if resp.hovered() {
+    } else if hovered {
         Color32::from_rgb(22, 22, 22)
     } else {
         Color32::TRANSPARENT
     };
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+        ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
     }
 
-    let max_chars = ((w - 24.0) / 7.2).max(12.0) as usize;
+    let play_reserve = if hovered { 38.0 } else { 0.0 };
+    let max_chars = ((w - 24.0 - play_reserve) / 7.2).max(10.0) as usize;
     let t_disp = truncate_str(title, max_chars);
     let s_disp = truncate_str(subtitle, max_chars + 4);
 
@@ -4715,14 +5543,34 @@ pub fn sidebar_playlist_item(
         TEXT_PRIMARY,
     );
     ui.painter().text(
-        egui::pos2(rect.left() + 12.0, rect.top() + 32.0),
+        egui::pos2(rect.left() + 12.0, rect.top() + 33.0),
         egui::Align2::LEFT_CENTER,
         s_disp,
         egui::FontId::proportional(11.5),
         TEXT_MUTED,
     );
 
-    resp
+    let mut play_clicked = false;
+    if hovered {
+        let play_c = pos2(rect.right() - 20.0, rect.center().y);
+        let play_r = egui::Rect::from_center_size(play_c, Vec2::splat(26.0));
+        let pr = ui.interact(play_r, ui.id().with(("sb_pl_play", title)), Sense::click());
+        ui.painter().circle_filled(
+            play_c,
+            12.0,
+            if pr.hovered() {
+                Color32::from_rgb(235, 235, 235)
+            } else {
+                Color32::WHITE
+            },
+        );
+        paint_icon(ui.painter(), play_c, 11.0, Icon::Play, Color32::BLACK);
+        if pr.clicked() {
+            play_clicked = true;
+        }
+    }
+
+    (resp.clicked() && !play_clicked, play_clicked)
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

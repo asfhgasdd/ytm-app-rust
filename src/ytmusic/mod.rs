@@ -3,8 +3,8 @@ pub mod browser_login;
 pub mod parser;
 
 use crate::model::{
-    AccountInfo, AudioQuality, HomePage, LibraryData, PlaylistDetail, ResolvedStream, SearchFilter,
-    SearchResults, Shelf, Track, TrackLyrics,
+    AccountInfo, ArtistDetail, AudioQuality, HomePage, LibraryData, PlaylistDetail, ResolvedStream,
+    ResolvedVideoStream, SearchFilter, SearchResults, Shelf, Track, TrackLyrics, TrackRelated,
 };
 use auth::{AuthSession, YTM_ORIGIN};
 use parking_lot::RwLock;
@@ -447,6 +447,41 @@ impl YtMusicClient {
         Ok(parser::parse_lyrics_response(video_id, &browse_json))
     }
 
+    /// Fetch official YouTube Music `RELATED` tab for a track (`next` -> `MPTRt_...` -> `browse`).
+    pub async fn get_related(&self, video_id: &str) -> Result<Option<TrackRelated>, String> {
+        if video_id.is_empty() || video_id.starts_with("local_") {
+            return Ok(None);
+        }
+        let next_json = self
+            .post_web_remix(
+                "next",
+                json!({
+                    "videoId": video_id,
+                    "isAudioOnly": true,
+                    "enablePersistentPlaylistPanel": true,
+                }),
+            )
+            .await?;
+
+        let Some(browse_id) = parser::parse_related_browse_id(&next_json) else {
+            return Ok(None);
+        };
+
+        let browse_json = self
+            .post_web_remix("browse", json!({ "browseId": browse_id }))
+            .await?;
+
+        Ok(parser::parse_related_response(video_id, &browse_json))
+    }
+
+    /// Load a full Artist / Profile channel page (`UC...` / `MPLA...`).
+    pub async fn get_artist(&self, browse_id: &str) -> Result<ArtistDetail, String> {
+        let json = self
+            .post_web_remix("browse", json!({ "browseId": browse_id }))
+            .await?;
+        Ok(parser::parse_artist_detail(&json, browse_id))
+    }
+
     /// Verify credentials and return active YouTube Music account profile.
     pub async fn verify_account(&self) -> Result<AccountInfo, String> {
         let auth_user = self
@@ -543,6 +578,119 @@ impl YtMusicClient {
                 "target": {
                     "videoId": video_id
                 }
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Dislike or remove dislike on a track (requires login).
+    pub async fn set_dislike_status(&self, video_id: &str, disliked: bool) -> Result<(), String> {
+        if !self.is_logged_in() {
+            return Err("Sign in to dislike tracks.".into());
+        }
+        let endpoint = if disliked {
+            "like/dislike"
+        } else {
+            "like/removelike"
+        };
+        self.post_web_remix(
+            endpoint,
+            json!({
+                "target": {
+                    "videoId": video_id
+                }
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Create a new YouTube Music playlist (`playlist/create`) and return its `playlistId`.
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        privacy: &str,
+    ) -> Result<String, String> {
+        if !self.is_logged_in() {
+            return Err("Sign in to create playlists.".into());
+        }
+        let priv_upper = match privacy.to_ascii_uppercase().as_str() {
+            "PUBLIC" => "PUBLIC",
+            "PRIVATE" => "PRIVATE",
+            _ => "UNLISTED",
+        };
+        let resp = self
+            .post_web_remix(
+                "playlist/create",
+                json!({
+                    "title": title.trim(),
+                    "description": description.trim(),
+                    "privacyStatus": priv_upper,
+                }),
+            )
+            .await?;
+        let pid = resp
+            .get("playlistId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(pid)
+    }
+
+    /// Add one or more tracks (`videoIds`) to a user playlist via `browse/edit_playlist`.
+    pub async fn add_tracks_to_playlist(
+        &self,
+        browse_id: &str,
+        video_ids: &[String],
+    ) -> Result<(), String> {
+        if !self.is_logged_in() {
+            return Err("Sign in to save tracks to playlists.".into());
+        }
+        let playlist_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
+        let actions: Vec<Value> = video_ids
+            .iter()
+            .filter(|v| !v.is_empty() && !v.starts_with("local_"))
+            .map(|vid| {
+                json!({
+                    "action": "ACTION_ADD_VIDEO",
+                    "addedVideoId": vid,
+                })
+            })
+            .collect();
+        if actions.is_empty() {
+            return Err("No online tracks to add.".into());
+        }
+        self.post_web_remix(
+            "browse/edit_playlist",
+            json!({
+                "playlistId": playlist_id,
+                "actions": actions,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Subscribe or unsubscribe to an artist channel (`subscription/subscribe` / `unsubscribe`).
+    pub async fn set_artist_subscribed(
+        &self,
+        channel_id: &str,
+        subscribe: bool,
+    ) -> Result<(), String> {
+        if !self.is_logged_in() {
+            return Err("Sign in to subscribe to artists.".into());
+        }
+        let endpoint = if subscribe {
+            "subscription/subscribe"
+        } else {
+            "subscription/unsubscribe"
+        };
+        self.post_web_remix(
+            endpoint,
+            json!({
+                "channelIds": [channel_id]
             }),
         )
         .await?;
@@ -745,6 +893,73 @@ impl YtMusicClient {
         }
     }
 
+    /// Resolve all playable direct video streams up to 4K (2160p60) across AV1, VP9, and H.264.
+    /// Prefers `ANDROID_VR` first (exposes 4K 2160p + 1440p + 1080p60), then `VISIONOS`, then `IOS`.
+    pub async fn resolve_video_stream(&self, video_id: &str) -> Result<crate::model::VideoStreamBundle, String> {
+        self.ensure_bootstrapped().await;
+        let visitor_data = self.state.read().visitor_data.clone();
+        let clients: &[(&str, &str, &str)] = &[
+            ("ANDROID_VR", "1.65.10", ANDROID_VR_UA),
+            ("VISIONOS", "0.1", VISIONOS_UA),
+            ("IOS", "20.10.4", IOS_UA),
+        ];
+        let mut last_err = "No video stream available".to_string();
+
+        for &(cname, cver, ua) in clients {
+            let mut client_obj = json!({
+                "clientName": cname,
+                "clientVersion": cver,
+                "hl": "en",
+                "gl": "US"
+            });
+            if !visitor_data.is_empty() {
+                client_obj["visitorData"] = Value::String(visitor_data.clone());
+            }
+            let body = json!({
+                "context": { "client": client_obj },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let mut req = self
+                .http
+                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header(USER_AGENT, ua)
+                .header(CONTENT_TYPE, "application/json");
+            if !visitor_data.is_empty() {
+                req = req.header("X-Goog-Visitor-Id", &visitor_data);
+            }
+            let Ok(resp) = req.json(&body).send().await else {
+                continue;
+            };
+            let Ok(val) = resp.json::<Value>().await else {
+                continue;
+            };
+            match collect_video_formats(&val, ua) {
+                Ok(bundle) => {
+                    if let Some(first) = bundle.streams.first() {
+                        let probe_ok = self
+                            .http
+                            .get(&first.url)
+                            .header(USER_AGENT, &first.user_agent)
+                            .header(reqwest::header::RANGE, "bytes=0-63")
+                            .timeout(Duration::from_secs(6))
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success())
+                            .unwrap_or(false);
+                        if probe_ok {
+                            return Ok(bundle);
+                        }
+                    }
+                    last_err = format!("{cname}: video URL returned 403/unreachable");
+                }
+                Err(e) => last_err = format!("{cname}: {e}"),
+            }
+        }
+        Err(last_err)
+    }
+
     async fn resolve_with_visionos(
         &self,
         video_id: &str,
@@ -887,6 +1102,95 @@ impl YtMusicClient {
             .map_err(|e| format!("ANDROID_VR JSON error: {e}"))?;
         pick_best_audio_format(&val, quality, prefer_m4a, ANDROID_VR_UA)
     }
+}
+
+fn collect_video_formats(
+    root: &Value,
+    user_agent: &str,
+) -> Result<crate::model::VideoStreamBundle, String> {
+    use crate::model::{VideoCodec, VideoStreamBundle};
+
+    let status = root
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        return Err(format!("Playability {status}"));
+    }
+
+    let mut candidates: Vec<(i64, ResolvedVideoStream)> = Vec::new();
+    for ptr in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
+        let Some(arr) = root.pointer(ptr).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for fmt in arr {
+            let Some(mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !mime.starts_with("video/") {
+                continue;
+            }
+            let codec = if mime.contains("avc1") && mime.starts_with("video/mp4") {
+                VideoCodec::H264
+            } else if mime.contains("av01") && mime.starts_with("video/mp4") {
+                VideoCodec::Av1
+            } else if (mime.contains("vp9") || mime.contains("vp09"))
+                && mime.starts_with("video/webm")
+            {
+                VideoCodec::Vp9
+            } else {
+                continue;
+            };
+            let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let width = fmt.get("width").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
+            let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(360) as u32;
+            let fps = fmt.get("fps").and_then(|v| v.as_u64()).unwrap_or(30) as u32;
+            let itag = fmt.get("itag").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let content_length = fmt
+                .get("contentLength")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok());
+
+            // Skip HDR/10-bit profiles only if SDR exists at same height by giving SDR a slight preference,
+            // and rank strictly by resolution (2160p 4K > 1440p > 1080p > 720p > 480p > 360p),
+            // then higher FPS (60fps > 30fps), then codec (MP4 H.264/AV1 > WebM VP9 for fastest MF seek/open).
+            // Prefer H.264 / VP9 over AV1 (Windows MF opens VP9 4K & H.264 1080p immediately!)
+            let codec_tiebreak: i64 = match codec {
+                VideoCodec::H264 => 30,
+                VideoCodec::Vp9 => 25,
+                VideoCodec::Av1 => 15,
+            };
+            let hdr_penalty: i64 = if mime.contains("vp09.02") || mime.contains("av01.0.12M.10") {
+                -5
+            } else {
+                0
+            };
+            let score: i64 = (height as i64) * 100 + (fps as i64) + codec_tiebreak + hdr_penalty;
+
+            candidates.push((
+                score,
+                ResolvedVideoStream {
+                    url: url.to_string(),
+                    user_agent: user_agent.to_string(),
+                    width,
+                    height,
+                    fps,
+                    itag,
+                    codec,
+                    content_length,
+                },
+            ));
+        }
+    }
+
+    candidates.sort_by_key(|(s, _)| -*s);
+    let streams: Vec<ResolvedVideoStream> = candidates.into_iter().map(|(_, v)| v).collect();
+    if streams.is_empty() {
+        return Err("No playable video formats found".to_string());
+    }
+    Ok(VideoStreamBundle { streams })
 }
 
 fn pick_best_audio_format(
@@ -1057,6 +1361,24 @@ mod tests {
         assert!(
             lyrics.is_some(),
             "expected official YouTube Music lyrics for Daft Punk - Instant Crush"
+        );
+
+        let related = rt
+            .block_on(client.get_related(&search.tracks[0].video_id))
+            .expect("get_related should succeed");
+        assert!(
+            related.as_ref().map(|r| !r.shelves.is_empty()).unwrap_or(false),
+            "expected non-empty Related shelves for Daft Punk - Instant Crush"
+        );
+
+        let artist = rt
+            .block_on(client.get_artist("UC_kRDKYrUlrbtrSiyu5Tflg"))
+            .expect("get_artist should succeed for Daft Punk");
+        assert!(
+            !artist.top_songs.is_empty() && !artist.shelves.is_empty(),
+            "expected Daft Punk top songs ({}) and shelves ({})",
+            artist.top_songs.len(),
+            artist.shelves.len()
         );
     }
 

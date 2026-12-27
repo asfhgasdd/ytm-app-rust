@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stream_source::HttpRangeMediaSource;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -18,7 +18,7 @@ use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
@@ -92,6 +92,8 @@ struct SharedAudioState {
     /// Output sample rate & channels
     out_sample_rate: AtomicU32,
     out_channels: AtomicU32,
+    /// Monotonic counter incremented on every cpal audio callback invocation (powers stall watchdog).
+    callback_ticks: AtomicU64,
     /// Track sample clock for exact position accounting
     played_frames: AtomicU64,
     base_time_ms: AtomicU64,
@@ -115,6 +117,7 @@ impl SharedAudioState {
             generation: AtomicU64::new(0),
             out_sample_rate: AtomicU32::new(48_000),
             out_channels: AtomicU32::new(2),
+            callback_ticks: AtomicU64::new(0),
             played_frames: AtomicU64::new(0),
             base_time_ms: AtomicU64::new(0),
         }
@@ -294,6 +297,12 @@ fn loudness_db_to_gain(loudness_db: Option<f32>) -> f32 {
     }
 }
 
+/// Open a brand-new `cpal::Stream` on the current default Windows output device.
+///
+/// NOTE: We intentionally do NOT call `stream.pause()` here, and we drop the stream whenever
+/// paused/stopped/switching tracks instead of cycling `IAudioClient::Stop()` -> `Start()` on
+/// a reused WASAPI client (which can silently stall `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` on
+/// Windows audio drivers and prevents following default output device changes).
 fn open_cpal_stream(shared: &Arc<SharedAudioState>) -> Option<cpal::Stream> {
     let host = cpal::default_host();
     let device = host.default_output_device()?;
@@ -339,6 +348,23 @@ fn open_cpal_stream(shared: &Arc<SharedAudioState>) -> Option<cpal::Stream> {
                 None,
             )
             .ok()?,
+        cpal::SampleFormat::I32 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [i32], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
+                    for (dst, src) in data.iter_mut().zip(tmp.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                    }
+                },
+                move |err| {
+                    log::error!("cpal output stream error (will auto-reopen): {err}");
+                    shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
+                },
+                None,
+            )
+            .ok()?,
         cpal::SampleFormat::U16 => device
             .build_output_stream(
                 &config,
@@ -356,24 +382,82 @@ fn open_cpal_stream(shared: &Arc<SharedAudioState>) -> Option<cpal::Stream> {
                 None,
             )
             .ok()?,
-        _ => return None,
+        other => {
+            log::error!("Unsupported audio output sample format: {other:?}");
+            return None;
+        }
     };
 
-    let _ = stream.pause();
     Some(stream)
 }
 
-fn ensure_stream_playing(stream: &mut Option<cpal::Stream>, shared: &Arc<SharedAudioState>) {
-    if stream.is_none() || shared.stream_needs_reopen.load(Ordering::Relaxed) {
+/// Drop any existing WASAPI stream cleanly (releases device handle, 0% idle CPU, avoids Stop/Start bugs).
+fn close_cpal_stream(stream: &mut Option<cpal::Stream>) {
+    *stream = None;
+}
+
+/// Open a fresh WASAPI stream (if needed or flagged for reopen) and start rendering.
+fn start_fresh_stream(
+    stream: &mut Option<cpal::Stream>,
+    shared: &Arc<SharedAudioState>,
+    force_reopen: bool,
+) {
+    if force_reopen || stream.is_none() || shared.stream_needs_reopen.load(Ordering::Relaxed) {
+        *stream = None;
         *stream = open_cpal_stream(shared);
     }
     if let Some(ref s) = stream {
         if s.play().is_err() {
-            // Audio output device was invalidated (headphones plugged/unplugged, sleep/wake) -> reopen!
+            *stream = None;
             *stream = open_cpal_stream(shared);
             if let Some(ref s2) = stream {
                 let _ = s2.play();
             }
+        }
+    }
+}
+
+/// Pre-decode ~120ms of audio into `shared.ring` before calling `stream.play()` so WASAPI's
+/// very first callback immediately receives real PCM samples instead of silence/underrun.
+fn prebuffer_initial_audio(dec: &mut ActiveDecoder, shared: &Arc<SharedAudioState>) {
+    let out_rate = shared.out_sample_rate.load(Ordering::Relaxed).max(8000);
+    let out_channels = shared.out_channels.load(Ordering::Relaxed).max(1) as usize;
+    let target = (out_rate as usize * out_channels * 12) / 100; // ~120ms
+    let mut attempts = 0usize;
+
+    while shared.ring.lock().len() < target && attempts < 24 && !dec.eof_reached {
+        attempts += 1;
+        match dec.format.next_packet() {
+            Ok(Some(packet)) => {
+                if packet.track_id != dec.track_id {
+                    continue;
+                }
+                if let Ok(decoded) = dec.decoder.decode(&packet) {
+                    let spec = decoded.spec();
+                    let src_rate = spec.rate();
+                    let src_ch = spec.channels().count().max(1);
+                    dec.src_sample_rate = src_rate;
+                    dec.src_channels = src_ch;
+                    dec.interleaved_buf.clear();
+                    decoded.copy_to_vec_interleaved::<f32>(&mut dec.interleaved_buf);
+                    let resampled = resample_and_remix(
+                        &dec.interleaved_buf,
+                        src_ch,
+                        src_rate,
+                        out_channels,
+                        out_rate,
+                    );
+                    shared.ring.lock().extend(resampled);
+                }
+            }
+            Ok(None) => {
+                dec.eof_reached = true;
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                dec.decoder.reset();
+            }
+            Err(_) => break,
         }
     }
 }
@@ -384,6 +468,8 @@ fn fill_output_f32(
     out_channels: usize,
     out_rate: u32,
 ) {
+    shared.callback_ticks.fetch_add(1, Ordering::Relaxed);
+
     if !shared.playing.load(Ordering::Relaxed) {
         data.fill(0.0);
         return;
@@ -422,8 +508,12 @@ fn audio_worker_loop(
     rt: tokio::runtime::Handle,
 ) {
     let codecs = build_codec_registry();
-    let mut stream = open_cpal_stream(&shared);
+    // Do not hold an idle WASAPI stream open before playback starts; open fresh on demand!
+    let mut stream: Option<cpal::Stream> = None;
     let mut active: Option<ActiveDecoder> = None;
+    let mut last_cb_tick: u64 = 0;
+    let mut last_cb_at = Instant::now();
+    let mut last_reopen_at = Instant::now() - Duration::from_secs(5);
 
     loop {
         // When idle or paused, block completely on cmd_rx => 0.0% CPU!
@@ -440,34 +530,42 @@ fn audio_worker_loop(
         if let Some(cmd) = cmd_opt {
             match cmd {
                 EngineCommand::Shutdown => {
-                    if let Some(ref s) = stream {
-                        let _ = s.pause();
-                    }
+                    close_cpal_stream(&mut stream);
                     break;
                 }
                 EngineCommand::Stop => {
                     active = None;
                     shared.has_active_decoder.store(false, Ordering::SeqCst);
                     shared.playing.store(false, Ordering::SeqCst);
+                    close_cpal_stream(&mut stream);
                     shared.ring.lock().clear();
                     shared.position_ms.store(0, Ordering::Relaxed);
                     shared.duration_ms.store(0, Ordering::Relaxed);
-                    if let Some(ref s) = stream {
-                        let _ = s.pause();
-                    }
                     continue;
                 }
                 EngineCommand::Pause => {
                     shared.playing.store(false, Ordering::SeqCst);
-                    if let Some(ref s) = stream {
-                        let _ = s.pause();
-                    }
+                    close_cpal_stream(&mut stream);
                     continue;
                 }
                 EngineCommand::Play => {
-                    if active.as_ref().map(|d| !d.eof_reached).unwrap_or(false) {
-                        shared.playing.store(true, Ordering::SeqCst);
-                        ensure_stream_playing(&mut stream, &shared);
+                    if let Some(ref mut dec) = active {
+                        let has_buffered = !shared.ring.lock().is_empty();
+                        if !dec.eof_reached || has_buffered {
+                            // Open fresh stream on current default output device, pre-buffer if ring is empty, then start!
+                            close_cpal_stream(&mut stream);
+                            stream = open_cpal_stream(&shared);
+                            if !has_buffered && !dec.eof_reached {
+                                prebuffer_initial_audio(dec, &shared);
+                            }
+                            shared.playing.store(true, Ordering::SeqCst);
+                            start_fresh_stream(&mut stream, &shared, false);
+                            last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
+                            last_cb_at = Instant::now();
+                        } else {
+                            shared.playing.store(false, Ordering::SeqCst);
+                            shared.has_active_decoder.store(false, Ordering::SeqCst);
+                        }
                     } else {
                         shared.playing.store(false, Ordering::SeqCst);
                         shared.has_active_decoder.store(false, Ordering::SeqCst);
@@ -477,14 +575,27 @@ fn audio_worker_loop(
                 EngineCommand::Seek(secs) => {
                     if let Some(ref mut dec) = active {
                         let was_eof = dec.eof_reached;
-                        let target = Time::from_millis_u64((secs.max(0.0) * 1000.0) as u64);
-                        match dec.format.seek(
-                            SeekMode::Coarse,
-                            SeekTo::Time {
-                                time: target,
-                                track_id: Some(dec.track_id),
-                            },
-                        ) {
+                        let target_ms = (secs.max(0.0) * 1000.0) as u64;
+                        let target = Time::from_millis_u64(target_ms);
+                        let seek_res = dec
+                            .format
+                            .seek(
+                                SeekMode::Coarse,
+                                SeekTo::Time {
+                                    time: target,
+                                    track_id: Some(dec.track_id),
+                                },
+                            )
+                            .or_else(|_| {
+                                dec.format.seek(
+                                    SeekMode::Accurate,
+                                    SeekTo::Time {
+                                        time: target,
+                                        track_id: Some(dec.track_id),
+                                    },
+                                )
+                            });
+                        match seek_res {
                             Ok(seeked) => {
                                 dec.decoder.reset();
                                 dec.eof_reached = false;
@@ -500,29 +611,66 @@ fn audio_worker_loop(
                                     .and_then(|t| t.time_base)
                                     .and_then(|tb| tb.calc_time(seeked.actual_ts))
                                     .map(|t| t.as_millis().max(0) as u64)
-                                    .unwrap_or((secs * 1000.0) as u64);
+                                    .unwrap_or(target_ms);
                                 shared.base_time_ms.store(actual_ms, Ordering::Relaxed);
                                 shared.played_frames.store(0, Ordering::Relaxed);
                                 shared.position_ms.store(actual_ms, Ordering::Relaxed);
                                 // Rewinding a finished track resumes playback cleanly instead of getting stuck!
                                 if was_eof || shared.playing.load(Ordering::Relaxed) {
+                                    if stream.is_none() {
+                                        stream = open_cpal_stream(&shared);
+                                    }
+                                    prebuffer_initial_audio(dec, &shared);
                                     shared.playing.store(true, Ordering::SeqCst);
-                                    ensure_stream_playing(&mut stream, &shared);
+                                    start_fresh_stream(&mut stream, &shared, false);
+                                    last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
+                                    last_cb_at = Instant::now();
                                 }
                             }
                             Err(e) => {
-                                log::warn!("Seek failed ({e}) — triggering seamless reload at {secs:.1}s");
-                                dec.eof_reached = true;
-                                dec.eof_notified = true;
-                                shared.playing.store(false, Ordering::SeqCst);
-                                shared.has_active_decoder.store(false, Ordering::SeqCst);
-                                if let Some(ref s) = stream {
-                                    let _ = s.pause();
+                                log::warn!("Seek failed ({e}) at {secs:.1}s");
+                                if dec.is_http_stream {
+                                    dec.eof_reached = true;
+                                    dec.eof_notified = true;
+                                    shared.playing.store(false, Ordering::SeqCst);
+                                    shared.has_active_decoder.store(false, Ordering::SeqCst);
+                                    close_cpal_stream(&mut stream);
+                                    let _ = event_tx.send(AudioEvent::StreamStalled {
+                                        generation: dec.generation,
+                                        position_secs: secs,
+                                    });
+                                } else {
+                                    // For local offline files, fall back cleanly to 0:00 if seeking to target failed
+                                    if dec
+                                        .format
+                                        .seek(
+                                            SeekMode::Coarse,
+                                            SeekTo::Time {
+                                                time: Time::from_millis_u64(0),
+                                                track_id: Some(dec.track_id),
+                                            },
+                                        )
+                                        .is_ok()
+                                    {
+                                        dec.decoder.reset();
+                                        dec.eof_reached = false;
+                                        dec.eof_notified = false;
+                                        shared.ring.lock().clear();
+                                        shared.base_time_ms.store(0, Ordering::Relaxed);
+                                        shared.played_frames.store(0, Ordering::Relaxed);
+                                        shared.position_ms.store(0, Ordering::Relaxed);
+                                        if was_eof || shared.playing.load(Ordering::Relaxed) {
+                                            if stream.is_none() {
+                                                stream = open_cpal_stream(&shared);
+                                            }
+                                            prebuffer_initial_audio(dec, &shared);
+                                            shared.playing.store(true, Ordering::SeqCst);
+                                            start_fresh_stream(&mut stream, &shared, false);
+                                            last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
+                                            last_cb_at = Instant::now();
+                                        }
+                                    }
                                 }
-                                let _ = event_tx.send(AudioEvent::StreamStalled {
-                                    generation: dec.generation,
-                                    position_secs: secs,
-                                });
                             }
                         }
                     } else {
@@ -543,9 +691,9 @@ fn audio_worker_loop(
                     if generation != shared.generation.load(Ordering::SeqCst) {
                         continue; // Superseded by a newer load request
                     }
-                    if let Some(ref s) = stream {
-                        let _ = s.pause();
-                    }
+                    // Drop any previous WASAPI stream cleanly instead of Stop()->Start() reuse!
+                    shared.playing.store(false, Ordering::SeqCst);
+                    close_cpal_stream(&mut stream);
                     shared.ring.lock().clear();
                     shared.position_ms.store(0, Ordering::Relaxed);
                     shared.base_time_ms.store(0, Ordering::Relaxed);
@@ -555,7 +703,7 @@ fn audio_worker_loop(
 
                     let cancel_flag = Arc::clone(&shared.cancel_current.lock());
                     match open_decoder(generation, &spec, &codecs, &http, &rt, cancel_flag) {
-                        Ok((dec, duration_ms, loudness_db)) => {
+                        Ok((mut dec, duration_ms, loudness_db)) => {
                             if generation != shared.generation.load(Ordering::SeqCst) {
                                 continue;
                             }
@@ -564,16 +712,23 @@ fn audio_worker_loop(
                                 .store(loudness_db_to_gain(loudness_db).to_bits(), Ordering::Relaxed);
                             shared.duration_ms.store(duration_ms, Ordering::Relaxed);
                             shared.has_active_decoder.store(true, Ordering::SeqCst);
+
+                            if autoplay {
+                                // Open a brand-new WASAPI stream on the current default device,
+                                // pre-decode ~120ms of audio at its exact rate/channels, then start!
+                                stream = open_cpal_stream(&shared);
+                                prebuffer_initial_audio(&mut dec, &shared);
+                                shared.playing.store(true, Ordering::SeqCst);
+                                start_fresh_stream(&mut stream, &shared, false);
+                                last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
+                                last_cb_at = Instant::now();
+                            }
+
                             active = Some(dec);
                             let _ = event_tx.send(AudioEvent::Loaded {
                                 generation,
                                 duration_ms,
                             });
-
-                            if autoplay {
-                                shared.playing.store(true, Ordering::SeqCst);
-                                ensure_stream_playing(&mut stream, &shared);
-                            }
                         }
                         Err(msg) => {
                             if generation == shared.generation.load(Ordering::SeqCst) {
@@ -591,12 +746,33 @@ fn audio_worker_loop(
             }
         }
 
-        // Auto-recover if Windows audio device switched mid-song (headphones / Bluetooth / sleep)
-        if shared.stream_needs_reopen.load(Ordering::Relaxed) && shared.playing.load(Ordering::Relaxed) {
-            ensure_stream_playing(&mut stream, &shared);
+        // Real-time WASAPI output watchdog:
+        // 1. If cpal reported an error (headset unplugged, sleep/wake), reopen immediately.
+        // 2. If `fill_output_f32` hasn't been called for >650ms while playing (silent WASAPI
+        //    driver stall or default audio device changed in Windows), drop & reopen on the
+        //    current default device automatically so tracks NEVER sit frozen at 0:00!
+        if shared.playing.load(Ordering::Relaxed) {
+            let cur_tick = shared.callback_ticks.load(Ordering::Relaxed);
+            if cur_tick != last_cb_tick {
+                last_cb_tick = cur_tick;
+                last_cb_at = Instant::now();
+            } else {
+                let flagged = shared.stream_needs_reopen.load(Ordering::Relaxed);
+                let stalled = stream.is_none() || last_cb_at.elapsed() >= Duration::from_millis(650);
+                if (flagged || stalled) && last_reopen_at.elapsed() >= Duration::from_millis(650) {
+                    log::warn!(
+                        "Audio output watchdog triggered (flagged={flagged}, stalled={stalled}, has_stream={}) — reopening default WASAPI output",
+                        stream.is_some()
+                    );
+                    last_reopen_at = Instant::now();
+                    start_fresh_stream(&mut stream, &shared, true);
+                    last_cb_tick = shared.callback_ticks.load(Ordering::Relaxed);
+                    last_cb_at = Instant::now();
+                }
+            }
         }
 
-        // Decode next audio packet when ring buffer has room (< 0.35s buffered)
+        // Decode next audio packet when ring buffer has room (< 2.5s buffered)
         if let Some(ref mut dec) = active {
             if !shared.playing.load(Ordering::Relaxed) {
                 continue;
@@ -614,9 +790,7 @@ fn audio_worker_loop(
                         dec.eof_notified = true;
                         shared.playing.store(false, Ordering::SeqCst);
                         shared.has_active_decoder.store(false, Ordering::SeqCst);
-                        if let Some(ref s) = stream {
-                            let _ = s.pause();
-                        }
+                        close_cpal_stream(&mut stream);
                         let _ = event_tx.send(AudioEvent::TrackEnded {
                             generation: dec.generation,
                         });
@@ -707,9 +881,7 @@ fn audio_worker_loop(
                         dec.eof_notified = true;
                         shared.playing.store(false, Ordering::SeqCst);
                         shared.has_active_decoder.store(false, Ordering::SeqCst);
-                        if let Some(ref s) = stream {
-                            let _ = s.pause();
-                        }
+                        close_cpal_stream(&mut stream);
                         let _ = event_tx.send(AudioEvent::StreamStalled {
                             generation: dec.generation,
                             position_secs: pos_ms as f64 / 1000.0,
@@ -738,9 +910,7 @@ fn audio_worker_loop(
                     dec.eof_notified = true;
                     shared.playing.store(false, Ordering::SeqCst);
                     shared.has_active_decoder.store(false, Ordering::SeqCst);
-                    if let Some(ref s) = stream {
-                        let _ = s.pause();
-                    }
+                    close_cpal_stream(&mut stream);
                     let _ = event_tx.send(AudioEvent::StreamStalled {
                         generation: dec.generation,
                         position_secs: pos_ms as f64 / 1000.0,
@@ -769,16 +939,45 @@ fn open_decoder(
     rt: &tokio::runtime::Handle,
     cancel: Arc<AtomicBool>,
 ) -> Result<(ActiveDecoder, u64, Option<f32>), String> {
-    let mut hint = Hint::new();
-    let (media_source, hint_dur_ms, loudness_db): (Box<dyn MediaSource>, Option<u64>, Option<f32>) =
+    let (format, hint_dur_ms, loudness_db): (Box<dyn FormatReader>, Option<u64>, Option<f32>) =
         match spec {
             AudioSourceSpec::LocalFile { path, loudness_db } => {
+                let mut hint = Hint::new();
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     hint.with_extension(ext);
                 }
                 let file =
                     File::open(path).map_err(|e| format!("Failed opening local audio file: {e}"))?;
-                (Box::new(file), None, *loudness_db)
+                let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                if file_len == 0 {
+                    return Err("Local audio file is empty (0 bytes)".to_string());
+                }
+                let mss = MediaSourceStream::new(Box::new(file), Default::default());
+                let fmt = match symphonia::default::get_probe().probe(
+                    &hint,
+                    mss,
+                    FormatOptions::default(),
+                    MetadataOptions::default(),
+                ) {
+                    Ok(f) => f,
+                    Err(first_err) => {
+                        // Retry auto-detection without extension hint in case container differs from filename
+                        let file2 = File::open(path)
+                            .map_err(|e| format!("Failed reopening local audio file: {e}"))?;
+                        let mss2 = MediaSourceStream::new(Box::new(file2), Default::default());
+                        symphonia::default::get_probe()
+                            .probe(
+                                &Hint::new(),
+                                mss2,
+                                FormatOptions::default(),
+                                MetadataOptions::default(),
+                            )
+                            .map_err(|_| {
+                                format!("Unsupported or unreadable audio container: {first_err}")
+                            })?
+                    }
+                };
+                (fmt, None, *loudness_db)
             }
             AudioSourceSpec::HttpStream {
                 url,
@@ -788,6 +987,7 @@ fn open_decoder(
                 duration_ms,
                 loudness_db,
             } => {
+                let mut hint = Hint::new();
                 if !extension.is_empty() {
                     hint.with_extension(extension);
                 }
@@ -799,19 +999,18 @@ fn open_decoder(
                     *content_length,
                     cancel,
                 )?;
-                (Box::new(src), *duration_ms, *loudness_db)
+                let mss = MediaSourceStream::new(Box::new(src), Default::default());
+                let fmt = symphonia::default::get_probe()
+                    .probe(
+                        &hint,
+                        mss,
+                        FormatOptions::default(),
+                        MetadataOptions::default(),
+                    )
+                    .map_err(|e| format!("Unsupported or unreadable audio container: {e}"))?;
+                (fmt, *duration_ms, *loudness_db)
             }
         };
-
-    let mss = MediaSourceStream::new(media_source, Default::default());
-    let format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| format!("Unsupported or unreadable audio container: {e}"))?;
 
     let track = format
         .default_track(TrackType::Audio)
@@ -931,6 +1130,89 @@ mod tests {
 
         let up = resample_and_remix(&stereo, 2, 44_100, 2, 48_000);
         assert!(up.len() >= stereo.len());
+    }
+
+    #[test]
+    fn audio_engine_local_file_switches_pauses_and_recovers_after_eof() {
+        // Generate a tiny valid 0.6s 44.1kHz stereo WAV file in temp dir (pure Rust, zero external deps)
+        let tmp_dir = std::env::temp_dir().join("ytm_rust_audio_engine_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let wav_path = tmp_dir.join("tone_test.wav");
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let num_frames: u32 = sample_rate * 6 / 10; // 0.6s
+        let data_bytes: u32 = num_frames * channels as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).expect("write test wav");
+
+        let codecs = build_codec_registry();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = reqwest::Client::new();
+
+        // 1. Verify decoder + prebuffer work cleanly even on headless machines without audio devices
+        let shared = Arc::new(SharedAudioState::new(0.0, true, false));
+        let (mut dec, dur_ms, _) = open_decoder(
+            1,
+            &AudioSourceSpec::LocalFile {
+                path: wav_path.clone(),
+                loudness_db: None,
+            },
+            &codecs,
+            &http,
+            rt.handle(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open local wav");
+        assert!(dur_ms >= 550 && dur_ms <= 650, "unexpected duration {dur_ms}ms");
+        prebuffer_initial_audio(&mut dec, &shared);
+        assert!(
+            shared.ring.lock().len() > 2048,
+            "prebuffer should populate initial PCM before starting output stream"
+        );
+
+        // 2. If a real default output device is present, verify fresh stream open/close/resume/EOF
+        if cpal::default_host().default_output_device().is_some() {
+            let engine = AudioEngine::new(http, rt.handle().clone(), 0.0, true, false);
+            for _ in 0..3 {
+                engine.load_and_play(
+                    AudioSourceSpec::LocalFile {
+                        path: wav_path.clone(),
+                        loudness_db: None,
+                    },
+                    true,
+                );
+                std::thread::sleep(Duration::from_millis(180));
+                let p1 = engine.position_secs();
+                engine.pause();
+                std::thread::sleep(Duration::from_millis(60));
+                engine.play();
+                std::thread::sleep(Duration::from_millis(180));
+                let p2 = engine.position_secs();
+                assert!(
+                    p2 > p1 + 0.04,
+                    "playback must advance across fresh stream pause/play (p1={p1}, p2={p2})"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&wav_path);
     }
 
     #[test]

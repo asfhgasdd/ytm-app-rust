@@ -7,6 +7,8 @@ pub struct Track {
     pub video_id: String,
     pub title: String,
     pub artists: Vec<String>,
+    #[serde(default)]
+    pub artist_browse_id: Option<String>,
     pub album: Option<String>,
     pub album_browse_id: Option<String>,
     pub duration_secs: Option<u64>,
@@ -14,6 +16,8 @@ pub struct Track {
     pub thumbnail_url: Option<String>,
     pub is_explicit: bool,
     pub is_liked: Option<bool>,
+    #[serde(default)]
+    pub is_disliked: Option<bool>,
     /// Populated when this track is available offline on disk.
     #[serde(default)]
     pub local_audio_path: Option<PathBuf>,
@@ -207,6 +211,9 @@ pub enum SearchFilter {
     Videos,
     Albums,
     Playlists,
+    Artists,
+    Profiles,
+    Podcasts,
 }
 
 impl SearchFilter {
@@ -216,7 +223,10 @@ impl SearchFilter {
             SearchFilter::Songs => "Songs",
             SearchFilter::Videos => "Videos",
             SearchFilter::Albums => "Albums",
-            SearchFilter::Playlists => "Playlists",
+            SearchFilter::Playlists => "Community playlists",
+            SearchFilter::Artists => "Artists",
+            SearchFilter::Profiles => "Profiles",
+            SearchFilter::Podcasts => "Podcasts",
         }
     }
 
@@ -228,6 +238,9 @@ impl SearchFilter {
             SearchFilter::Videos => Some("EgWKAQIQAWoMEAMQBBAJEAoQBRAV"),
             SearchFilter::Albums => Some("EgWKAQIYAWoMEAMQBBAJEAoQBRAV"),
             SearchFilter::Playlists => Some("EgeKAQQoAEABagwQAxAEEAkQChAFEBU%3D"),
+            SearchFilter::Artists => Some("EgWKAQIgAWoMEAMQBBAJEAoQBRAV"),
+            SearchFilter::Profiles => Some("EgWKAQJYAWoMEAMQBBAJEAoQBRAV"),
+            SearchFilter::Podcasts => Some("EgWKAQJQAWoMEAMQBBAJEAoQBRAV"),
         }
     }
 }
@@ -242,6 +255,45 @@ pub struct PlaylistDetail {
     #[serde(default)]
     pub local_thumb_path: Option<PathBuf>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub is_album: bool,
+    #[serde(default)]
+    pub artist_name: Option<String>,
+    #[serde(default)]
+    pub artist_browse_id: Option<String>,
+    #[serde(default)]
+    pub artist_avatar_url: Option<String>,
+    #[serde(default)]
+    pub related_shelves: Vec<Shelf>,
+}
+
+/// Full desktop YouTube Music Artist / Profile page (`UC...` / `MPLA...`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ArtistDetail {
+    pub browse_id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub description: Option<String>,
+    pub banner_url: Option<String>,
+    pub avatar_url: Option<String>,
+    pub channel_id: Option<String>,
+    pub subscriber_count: Option<String>,
+    pub subscribed: bool,
+    pub shuffle_playlist_id: Option<String>,
+    pub radio_playlist_id: Option<String>,
+    pub top_songs: Vec<Track>,
+    pub top_songs_browse_id: Option<String>,
+    pub shelves: Vec<Shelf>,
+}
+
+/// Now Playing `RELATED` tab data (`MPTRt_...` browse endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrackRelated {
+    pub video_id: String,
+    pub shelves: Vec<Shelf>,
+    pub about_title: Option<String>,
+    pub about_description: Option<String>,
+    pub about_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +416,127 @@ pub struct ResolvedStream {
     pub loudness_db: Option<f32>,
     pub user_agent: String,
     pub extension: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoQuality {
+    /// Highest available up to 4K (2160p).
+    #[default]
+    Auto,
+    Uhd2160p,
+    Qhd1440p,
+    Fhd1080p,
+    Hd720p,
+    Sd480p,
+}
+
+impl VideoQuality {
+    pub fn max_height(self) -> u32 {
+        match self {
+            VideoQuality::Auto | VideoQuality::Uhd2160p => 2160,
+            VideoQuality::Qhd1440p => 1440,
+            VideoQuality::Fhd1080p => 1080,
+            VideoQuality::Hd720p => 720,
+            VideoQuality::Sd480p => 480,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoQuality::Auto => "Auto (up to 4K)",
+            VideoQuality::Uhd2160p => "2160p 4K",
+            VideoQuality::Qhd1440p => "1440p QHD",
+            VideoQuality::Fhd1080p => "1080p HD",
+            VideoQuality::Hd720p => "720p",
+            VideoQuality::Sd480p => "480p",
+        }
+    }
+
+    pub fn short_badge(height: u32) -> String {
+        match height {
+            2100.. => "4K".to_string(),
+            1400..=2099 => "1440p".to_string(),
+            1000..=1399 => "1080p".to_string(),
+            700..=999 => "720p".to_string(),
+            450..=699 => "480p".to_string(),
+            h if h > 0 => format!("{h}p"),
+            _ => "HD".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Vp9,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Vp9 => "VP9",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+}
+
+/// Resolved video stream returned by Innertube player for `Video` mode (H.264, VP9, or AV1 up to 4K).
+#[derive(Debug, Clone)]
+pub struct ResolvedVideoStream {
+    pub url: String,
+    pub user_agent: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[allow(dead_code)]
+    pub itag: u32,
+    pub codec: VideoCodec,
+    pub content_length: Option<u64>,
+}
+
+impl ResolvedVideoStream {
+    pub fn resolution_badge(&self) -> String {
+        let base = VideoQuality::short_badge(self.height);
+        if self.fps >= 50 {
+            format!("{base}60")
+        } else {
+            base
+        }
+    }
+}
+
+/// All playable direct video streams for a track, sorted from highest quality (up to 4K) down.
+#[derive(Debug, Clone)]
+pub struct VideoStreamBundle {
+    pub streams: Vec<ResolvedVideoStream>,
+}
+
+impl VideoStreamBundle {
+    /// Return candidates ordered for playback at `preferred` quality (highest matching quality first,
+    /// then lower fallbacks so hardware/codec fallbacks always succeed).
+    pub fn ordered_candidates(&self, preferred: VideoQuality) -> Vec<ResolvedVideoStream> {
+        let max_h = preferred.max_height();
+        let mut eligible: Vec<ResolvedVideoStream> = self
+            .streams
+            .iter()
+            .filter(|s| s.height <= max_h + 60)
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            eligible = self.streams.clone();
+        }
+        eligible
+    }
+
+    /// Distinct available heights (descending, e.g. `[2160, 1440, 1080, 720, 480]`).
+    pub fn available_heights(&self) -> Vec<u32> {
+        let mut hs: Vec<u32> = self.streams.iter().map(|s| s.height).collect();
+        hs.sort_unstable_by(|a, b| b.cmp(a));
+        hs.dedup();
+        hs
+    }
 }
 
 #[derive(Debug, Clone)]

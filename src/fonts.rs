@@ -32,8 +32,12 @@ impl FontVault {
             // - Segoe UI (0.9 MB): Latin, Turkish, Vietnamese, Cyrillic, Greek, Arabic, Hebrew
             // - Microsoft YaHei Light (11.6 MB): Japanese (Hiragana/Katakana/Kanji) + Chinese + CJK brackets
             // - Malgun Gothic Semilight (4.8 MB): Korean (Hangul)
-            // - Nirmala UI (5.0 MB): Devanagari (Hindi), Bengali, Tamil, Telugu, Kannada, Malayalam, etc.
+            // - Nirmala UI (5.0 MB): Devanagari (Hindi), Bengali, Tamil, Telugu, Kannada, Malayalam, Sinhala
             // - Leelawadee UI (0.4 MB): Thai, Lao, Khmer
+            // - Myanmar Text (0.3 MB): Burmese / Myanmar
+            // - Sylfaen (0.3 MB): Georgian, Armenian
+            // - Gadugi (0.2 MB): Cherokee, Canadian Aboriginal
+            // - Ebrima (1.0 MB): Ethiopic, N'Ko, Tifinagh, Vai
             // - Segoe UI Symbol (2.4 MB): musical & Unicode symbols
             let specs: &[(&'static str, &str, u32)] = &[
                 ("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf", 0),
@@ -41,6 +45,10 @@ impl FontVault {
                 ("win_malgun", r"C:\Windows\Fonts\malgunsl.ttf", 0),
                 ("win_nirmala", r"C:\Windows\Fonts\Nirmala.ttc", 0),
                 ("win_leelaw", r"C:\Windows\Fonts\LeelawUI.ttf", 0),
+                ("win_myanmar", r"C:\Windows\Fonts\mmrtext.ttf", 0),
+                ("win_sylfaen", r"C:\Windows\Fonts\sylfaen.ttf", 0),
+                ("win_gadugi", r"C:\Windows\Fonts\gadugi.ttf", 0),
+                ("win_ebrima", r"C:\Windows\Fonts\ebrima.ttf", 0),
                 ("win_segoe_sym", r"C:\Windows\Fonts\seguisym.ttf", 0),
             ];
 

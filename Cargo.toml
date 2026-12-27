@@ -1,6 +1,6 @@
 [package]
 name = "ytm-rust"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "Ultra-lightweight, zero-VRAM, 100% pure-Rust YouTube Music desktop player with offline downloads, custom notifications, login, and customizable global keybinds"
 
@@ -15,14 +15,16 @@ softbuffer = "0.4"
 tiny-skia = "0.12"
 ab_glyph = "0.2"
 
-# 100% pure-Rust audio output & decoding (M4A/AAC, WebM/Opus, MP3, FLAC, OGG, WAV)
+# 100% pure-Rust audio & video output/decoding (M4A/AAC, WebM/Opus, MP3, FLAC, OGG, WAV, MP4/H.264)
 cpal = "0.15"
 symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "isomp4", "aac", "mkv", "ogg", "mp3", "flac", "vorbis", "wav", "pcm"] }
 symphonia-opus = "0.1"
+rusty_h264-decoder = "1.0"
+rusty_h264-common = "1.0"
 
 # Async networking (pure-Rust rustls — no OpenSSL)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }
 futures-util = "0.3"
 url = "2"
 
@@ -52,6 +54,21 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
     "Win32_Graphics_Dwm",
+] }
+# GPU hardware video decoding ONLY (Media Foundation + D3D11 DXVA — dropped immediately when not playing video -> 0 MB VRAM!)
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
 ] }
 
 [profile.release]

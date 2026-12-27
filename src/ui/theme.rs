@@ -388,9 +388,13 @@ pub fn badge_pill(ui: &mut Ui, text: &str, color: Color32) {
 
 pub enum TrackRowAction {
     Play,
+    #[allow(dead_code)]
     AddToQueue,
     Download,
     DeleteOffline,
+    Like,
+    Dislike,
+    OpenMenu(egui::Pos2),
 }
 
 /// Sleek YouTube Music flat track row (clean, frameless, subtle hover highlight & hover-only actions).
@@ -478,7 +482,7 @@ pub fn render_track_row(
                 ui.add_space(10.0);
 
                 // Title & artist column
-                let right_reserve = if show_hover_actions { 150.0 } else { 64.0 };
+                let right_reserve = if show_hover_actions { 206.0 } else { 64.0 };
                 let avail_w = (ui.available_width() - right_reserve).max(120.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(avail_w, art_sz),
@@ -524,14 +528,14 @@ pub fn render_track_row(
                 );
                 let body_resp = ui.interact(
                     body_hit,
-                    ui.id().with(("track_row_body", &track.video_id)),
+                    ui.id().with(("track_row_body", index, &track.video_id)),
                     Sense::click(),
                 );
                 if body_resp.clicked() && playable {
                     action = Some(TrackRowAction::Play);
                 }
 
-                // Right-aligned duration (hidden if absent, e.g. YTM Top search rows) & hover-only vector actions!
+                // Right-aligned duration & desktop YTM hover actions (`⋮`, Like, Dislike, Download/Queue)!
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let has_dur = track.duration_secs.is_some()
                         || track
@@ -548,6 +552,21 @@ pub fn render_track_row(
                                     .color(TEXT_SECONDARY),
                             ),
                         );
+                    }
+
+                    if row_hovered {
+                        let more_resp = icon_button(
+                            ui,
+                            Icon::MoreVert,
+                            15.0,
+                            28.0,
+                            TEXT_SECONDARY,
+                            Color32::WHITE,
+                            "Action menu",
+                        );
+                        if more_resp.clicked() {
+                            action = Some(TrackRowAction::OpenMenu(more_resp.rect.left_bottom()));
+                        }
                     }
 
                     if show_delete {
@@ -617,20 +636,35 @@ pub fn render_track_row(
                         }
                     }
 
-                    if playable
-                        && row_hovered
-                        && icon_button(
+                    if !offline_mode && row_hovered {
+                        let liked = track.is_liked.unwrap_or(false);
+                        let disliked = track.is_disliked.unwrap_or(false);
+                        if icon_button(
                             ui,
-                            Icon::QueueAdd,
-                            15.0,
+                            if liked { Icon::ThumbUpFilled } else { Icon::ThumbUp },
+                            14.0,
                             28.0,
-                            TEXT_SECONDARY,
+                            if liked { Color32::WHITE } else { TEXT_SECONDARY },
                             Color32::WHITE,
-                            "Add to queue",
+                            if liked { "Remove like" } else { "Like" },
                         )
                         .clicked()
-                    {
-                        action = Some(TrackRowAction::AddToQueue);
+                        {
+                            action = Some(TrackRowAction::Like);
+                        }
+                        if icon_button(
+                            ui,
+                            if disliked { Icon::ThumbDownFilled } else { Icon::ThumbDown },
+                            14.0,
+                            28.0,
+                            if disliked { Color32::WHITE } else { TEXT_SECONDARY },
+                            Color32::WHITE,
+                            if disliked { "Remove dislike" } else { "Dislike" },
+                        )
+                        .clicked()
+                        {
+                            action = Some(TrackRowAction::Dislike);
+                        }
                     }
                 });
             });

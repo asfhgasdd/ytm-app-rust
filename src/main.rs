@@ -12,6 +12,9 @@ mod popup;
 mod render;
 mod tray;
 mod ui;
+mod video;
+#[cfg(windows)]
+mod video_mf;
 mod ytmusic;
 
 fn main() {

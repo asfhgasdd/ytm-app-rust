@@ -30,6 +30,9 @@ pub struct HttpRangeMediaSource {
     url: String,
     user_agent: String,
     pos: u64,
+    chunk_size: u64,
+    max_cached_chunks: usize,
+    prefetch_ahead: u64,
     store: Arc<(Mutex<ChunkStore>, Condvar)>,
     cancel: Arc<AtomicBool>,
 }
@@ -42,6 +45,53 @@ impl HttpRangeMediaSource {
         user_agent: String,
         known_len: Option<u64>,
         cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::open_with_tuning(
+            client,
+            rt,
+            url,
+            user_agent,
+            known_len,
+            cancel,
+            CHUNK_SIZE,
+            MAX_CACHED_CHUNKS,
+            PREFETCH_AHEAD,
+        )
+    }
+
+    /// Higher-throughput tuning for 1080p/1440p/4K video streams (2 MB chunks, 6 MB lookahead, 12 MB cap).
+    pub fn open_for_video(
+        client: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        url: String,
+        user_agent: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::open_with_tuning(
+            client,
+            rt,
+            url,
+            user_agent,
+            known_len,
+            cancel,
+            2 * 1024 * 1024,
+            6,
+            3,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_tuning(
+        client: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        url: String,
+        user_agent: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        chunk_size: u64,
+        max_cached_chunks: usize,
+        prefetch_ahead: u64,
     ) -> Result<Self, String> {
         let store = Arc::new((
             Mutex::new(ChunkStore {
@@ -61,6 +111,9 @@ impl HttpRangeMediaSource {
             url,
             user_agent,
             pos: 0,
+            chunk_size,
+            max_cached_chunks,
+            prefetch_ahead,
             store,
             cancel,
         };
@@ -92,9 +145,9 @@ impl HttpRangeMediaSource {
             return;
         }
         let total_len = self.total_len();
-        for delta in 1..=PREFETCH_AHEAD {
+        for delta in 1..=self.prefetch_ahead {
             let next_idx = cur_chunk + delta;
-            if total_len > 0 && next_idx * CHUNK_SIZE >= total_len {
+            if total_len > 0 && next_idx * self.chunk_size >= total_len {
                 break;
             }
             self.spawn_chunk_fetch(next_idx);
@@ -115,7 +168,7 @@ impl HttpRangeMediaSource {
                 touch_chunk_lru(&mut st.lru, chunk_idx);
                 return Ok(());
             }
-            if st.total_len > 0 && chunk_idx * CHUNK_SIZE >= st.total_len {
+            if st.total_len > 0 && chunk_idx * self.chunk_size >= st.total_len {
                 return Ok(());
             }
             // Clear any stale error from a prior attempt on this chunk
@@ -153,7 +206,7 @@ impl HttpRangeMediaSource {
             if st.chunks.contains_key(&chunk_idx) || st.in_flight.contains(&chunk_idx) {
                 return;
             }
-            if st.total_len > 0 && chunk_idx * CHUNK_SIZE >= st.total_len {
+            if st.total_len > 0 && chunk_idx * self.chunk_size >= st.total_len {
                 return;
             }
             st.in_flight.insert(chunk_idx);
@@ -166,10 +219,20 @@ impl HttpRangeMediaSource {
         let ua = self.user_agent.clone();
         let store = Arc::clone(&self.store);
         let cancel = Arc::clone(&self.cancel);
+        let chunk_size = self.chunk_size;
+        let max_cached_chunks = self.max_cached_chunks;
 
         self.rt.spawn(async move {
-            let res =
-                fetch_chunk_async(&client, &url, &ua, chunk_idx, known_total, &cancel).await;
+            let res = fetch_chunk_async(
+                &client,
+                &url,
+                &ua,
+                chunk_idx,
+                chunk_size,
+                known_total,
+                &cancel,
+            )
+            .await;
             let (lock, cv) = &*store;
             let mut st = lock.lock();
             st.in_flight.remove(&chunk_idx);
@@ -181,7 +244,7 @@ impl HttpRangeMediaSource {
                         }
                     }
                     // Evict oldest chunk that isn't currently active or just fetched
-                    while st.lru.len() >= MAX_CACHED_CHUNKS {
+                    while st.lru.len() >= max_cached_chunks {
                         let victim = st
                             .lru
                             .iter()
@@ -221,15 +284,16 @@ async fn fetch_chunk_async(
     url: &str,
     ua: &str,
     chunk_idx: u64,
+    chunk_size: u64,
     mut known_total: u64,
     cancel: &Arc<AtomicBool>,
 ) -> io::Result<(Vec<u8>, Option<u64>)> {
-    let chunk_start = chunk_idx * CHUNK_SIZE;
+    let chunk_start = chunk_idx * chunk_size;
     if known_total > 0 && chunk_start >= known_total {
         return Ok((Vec::new(), Some(known_total)));
     }
 
-    let mut assembled = Vec::with_capacity(CHUNK_SIZE as usize);
+    let mut assembled = Vec::with_capacity(chunk_size as usize);
     let mut discovered_total = if known_total > 0 {
         Some(known_total)
     } else {
@@ -244,9 +308,9 @@ async fn fetch_chunk_async(
         }
 
         let target_len = if known_total > 0 {
-            (known_total.saturating_sub(chunk_start)).min(CHUNK_SIZE) as usize
+            (known_total.saturating_sub(chunk_start)).min(chunk_size) as usize
         } else {
-            CHUNK_SIZE as usize
+            chunk_size as usize
         };
         if assembled.len() >= target_len {
             break;
@@ -273,7 +337,7 @@ async fn fetch_chunk_async(
                 known_total = part.len() as u64;
                 discovered_total = Some(known_total);
             }
-            let take = part.len().min(CHUNK_SIZE as usize);
+            let take = part.len().min(chunk_size as usize);
             assembled.extend_from_slice(&part[..take]);
             break;
         } else {
@@ -377,8 +441,8 @@ impl Read for HttpRangeMediaSource {
             return Ok(0);
         }
 
-        let chunk_idx = self.pos / CHUNK_SIZE;
-        let offset = (self.pos % CHUNK_SIZE) as usize;
+        let chunk_idx = self.pos / self.chunk_size;
+        let offset = (self.pos % self.chunk_size) as usize;
 
         self.ensure_chunk(chunk_idx)?;
         // Keep the next 2 chunks (~64 seconds of audio) downloading asynchronously ahead of playback!
@@ -444,7 +508,7 @@ impl Seek for HttpRangeMediaSource {
         }
         self.pos = new_pos as u64;
         // Proactively warm the target chunk on seek for snappy scrubbing
-        let target_chunk = self.pos / CHUNK_SIZE;
+        let target_chunk = self.pos / self.chunk_size;
         self.spawn_chunk_fetch(target_chunk);
         Ok(self.pos)
     }
