@@ -1794,7 +1794,7 @@ impl YtmApp {
             }
         }
         if let Some(started) = self.awaiting_video_first_frame {
-            if started.elapsed() >= Duration::from_secs(4) || (!self.video.is_active() && !self.video_loading) {
+            if started.elapsed() >= Duration::from_secs(12) || (!self.video.is_active() && !self.video_loading) {
                 self.awaiting_video_first_frame = None;
                 self.audio.play();
             }

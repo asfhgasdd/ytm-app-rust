@@ -316,6 +316,7 @@ impl MfGpuDecoder {
 
     pub fn seek(&mut self, target_ms: u64) -> bool {
         unsafe {
+            let _ = self.reader.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
             let prop = PROPVARIANT::from((target_ms as i64).saturating_mul(10_000));
             let ok = self
                 .reader

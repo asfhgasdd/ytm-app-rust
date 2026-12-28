@@ -35,7 +35,9 @@ enum VideoCmd {
         candidates: Vec<ResolvedVideoStream>,
         start_pos_ms: u64,
     },
-    Stop,
+    Stop {
+        generation: u64,
+    },
     Shutdown,
 }
 
@@ -142,14 +144,14 @@ impl VideoEngine {
     }
 
     pub fn stop(&mut self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let stop_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancel_current.lock().store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
         *self.latest_frame.lock() = None;
         *self.active_info.lock() = None;
         self.texture = None;
         self.uploaded_seq = 0;
-        let _ = self.cmd_tx.send(VideoCmd::Stop);
+        let _ = self.cmd_tx.send(VideoCmd::Stop { generation: stop_gen });
     }
 
     pub fn is_active(&self) -> bool {
@@ -275,11 +277,13 @@ fn video_worker_loop(
         if let Some(cmd) = cmd_opt {
             match cmd {
                 VideoCmd::Shutdown => break,
-                VideoCmd::Stop => {
+                VideoCmd::Stop { generation: stop_gen } => {
                     // Dropping `active` releases D3D11 + Media Foundation -> 0 MB VRAM!
                     active = None;
                     *active_info.lock() = None;
-                    active_flag.store(false, Ordering::SeqCst);
+                    if stop_gen == generation.load(Ordering::SeqCst) {
+                        active_flag.store(false, Ordering::SeqCst);
+                    }
                     continue;
                 }
                 VideoCmd::Start {
