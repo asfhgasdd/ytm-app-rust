@@ -1041,7 +1041,11 @@ fn render_shelves_list(
             ui.add_space(14.0);
         }
 
-        let mut sa = ScrollArea::horizontal().id_salt((salt_prefix, s_idx));
+        let horiz_intent = ui.input(|i| i.modifiers.shift || i.smooth_scroll_delta.x.abs() > 0.1);
+        let mut sa = ScrollArea::horizontal()
+            .id_salt((salt_prefix, s_idx))
+            .drag_to_scroll(false)
+            .enable_scrolling(horiz_intent);
         if let Some(tx) = target_x.take() {
             sa = sa.horizontal_scroll_offset(tx);
             ui.ctx().data_mut(|d| d.remove::<f32>(offset_id));
@@ -1103,7 +1107,7 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
         if !tracks.is_empty() {
             ui.label(RichText::new("Downloaded songs").size(22.0).strong());
             ui.add_space(8.0);
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show(ui, |ui| {
                 for (i, track) in tracks.iter().enumerate() {
                     let is_cur = v.current_track.map(|c| c.video_id == track.video_id).unwrap_or(false);
                     if let Some(act) = render_track_row(
@@ -1154,7 +1158,7 @@ pub fn render_home(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIntent>
         }
     }
 
-    let mut sa = ScrollArea::vertical()
+    let mut sa = ScrollArea::vertical().drag_to_scroll(false)
         .id_salt("home_main_vertical_scroll")
         .auto_shrink([false, false]);
     if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("home_reset_scroll"))).unwrap_or(false) {
@@ -1300,7 +1304,7 @@ pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
     }
 
     if v.explore_loading && v.explore_shelves.is_empty() {
-        ScrollArea::vertical()
+        ScrollArea::vertical().drag_to_scroll(false)
             .id_salt("explore_skeleton_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1320,7 +1324,7 @@ pub fn render_explore(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
         return;
     }
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().drag_to_scroll(false)
         .id_salt(("explore_main_scroll", v.explore_category_title.unwrap_or("root")))
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -1374,7 +1378,7 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
     ui.add_space(16.0);
 
     if v.search_loading {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show(ui, |ui| {
             render_skeleton_search_view(ui, v.settings.compact_mode);
         });
         return;
@@ -1407,7 +1411,7 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         return;
     };
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show(ui, |ui| {
         // Exact YouTube Music desktop "Top result" featured card (like CROMATICO EP card!)
         if let Some(ref top) = results.top_result {
             ui.label(RichText::new("Top result").size(20.0).strong());
@@ -1577,7 +1581,12 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         if !results.artists.is_empty() {
             ui.label(RichText::new("Artists").size(20.0).strong());
             ui.add_space(10.0);
-            ScrollArea::horizontal().id_salt("search_artists").show(ui, |ui| {
+            let horiz_intent = ui.input(|i| i.modifiers.shift || i.smooth_scroll_delta.x.abs() > 0.1);
+            ScrollArea::horizontal()
+                .id_salt("search_artists")
+                .drag_to_scroll(false)
+                .enable_scrolling(horiz_intent)
+                .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for item in &results.artists {
                         render_ytm_shelf_item(ui, item, accent, v.images, intents);
@@ -1591,7 +1600,12 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         if !results.albums.is_empty() {
             ui.label(RichText::new("Albums").size(20.0).strong());
             ui.add_space(10.0);
-            ScrollArea::horizontal().id_salt("search_albums").show(ui, |ui| {
+            let horiz_intent = ui.input(|i| i.modifiers.shift || i.smooth_scroll_delta.x.abs() > 0.1);
+            ScrollArea::horizontal()
+                .id_salt("search_albums")
+                .drag_to_scroll(false)
+                .enable_scrolling(horiz_intent)
+                .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for item in &results.albums {
                         render_ytm_shelf_item(ui, item, accent, v.images, intents);
@@ -1605,7 +1619,12 @@ pub fn render_search(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         if !results.playlists.is_empty() {
             ui.label(RichText::new("Community playlists").size(20.0).strong());
             ui.add_space(10.0);
-            ScrollArea::horizontal().id_salt("search_playlists").show(ui, |ui| {
+            let horiz_intent = ui.input(|i| i.modifiers.shift || i.smooth_scroll_delta.x.abs() > 0.1);
+            ScrollArea::horizontal()
+                .id_salt("search_playlists")
+                .drag_to_scroll(false)
+                .enable_scrolling(horiz_intent)
+                .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for item in &results.playlists {
                         render_ytm_shelf_item(ui, item, accent, v.images, intents);
@@ -1983,7 +2002,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
     ui.add_space(20.0);
 
     if v.library_loading {
-        ScrollArea::vertical()
+        ScrollArea::vertical().drag_to_scroll(false)
             .id_salt("library_skeleton_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| match *v.library_subtab {
@@ -2018,7 +2037,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
             };
             sort_library_items(&mut items, *v.library_sort);
 
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt("library_all_grid_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -2043,7 +2062,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                 .collect();
             sort_library_items(&mut items, *v.library_sort);
 
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt("library_playlists_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -2078,7 +2097,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                         .color(TEXT_SECONDARY),
                 );
             } else {
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt("library_albums_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2118,7 +2137,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                         .color(TEXT_SECONDARY),
                 );
             } else {
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt("library_artists_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2155,7 +2174,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                         .color(TEXT_SECONDARY),
                 );
             } else {
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt("library_profiles_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2185,7 +2204,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                         .color(TEXT_SECONDARY),
                 );
             } else {
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt("library_podcasts_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2233,7 +2252,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
                 ui.add_space(12.0);
             }
             let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt("liked_rows_scroll")
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, tracks.len(), |ui, row_range| {
@@ -2297,7 +2316,7 @@ pub fn render_library(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInte
             );
             ui.add_space(10.0);
             let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt("history_rows_scroll")
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, v.library_data.history_tracks.len(), |ui, row_range| {
@@ -2484,7 +2503,7 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
         } else {
             ui.available_height()
         };
-        ScrollArea::vertical()
+        ScrollArea::vertical().drag_to_scroll(false)
             .id_salt("downloads_playlists_scroll")
             .max_height(pl_area_max_h)
             .auto_shrink([false, true])
@@ -2637,7 +2656,7 @@ pub fn render_downloads(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiIn
 
     if show_songs && !filtered.is_empty() {
         let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
-        ScrollArea::vertical()
+        ScrollArea::vertical().drag_to_scroll(false)
             .id_salt("downloads_rows_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
@@ -3815,7 +3834,7 @@ pub fn render_playlist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
             }
 
             let row_h = if v.settings.compact_mode { 46.0 } else { 58.0 };
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt(("playlist_rows", &detail.browse_id))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -3883,7 +3902,7 @@ pub fn render_artist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
     let accent = accent_color(v.settings.accent);
 
     if v.artist_loading {
-        ScrollArea::vertical()
+        ScrollArea::vertical().drag_to_scroll(false)
             .id_salt("artist_skel_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -3913,7 +3932,7 @@ pub fn render_artist(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInten
         paint_blurred_cover_backdrop(ui.painter(), bd_rect, &bd, 64.0 / total_h, 1.0);
     }
 
-    ScrollArea::vertical()
+    ScrollArea::vertical().drag_to_scroll(false)
         .id_salt(("artist_page_scroll", &artist.browse_id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -4655,7 +4674,7 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                     return;
                 }
                 if v.related_loading {
-                    ScrollArea::vertical()
+                    ScrollArea::vertical().drag_to_scroll(false)
                         .id_salt("ytm_related_skel_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -4674,7 +4693,7 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                     return;
                 };
 
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt(("ytm_related_scroll", &rel.video_id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -4720,7 +4739,7 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                 };
 
                 if v.lyrics_loading {
-                    ScrollArea::vertical()
+                    ScrollArea::vertical().drag_to_scroll(false)
                         .id_salt("ytm_lyrics_skel_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -4741,7 +4760,7 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                     return;
                 };
 
-                ScrollArea::vertical()
+                ScrollArea::vertical().drag_to_scroll(false)
                     .id_salt(("ytm_lyrics_scroll", &track.video_id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -4840,7 +4859,7 @@ pub fn render_player_overlay(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec
                 return;
             }
 
-            ScrollArea::vertical()
+            ScrollArea::vertical().drag_to_scroll(false)
                 .id_salt("up_next_rows_scroll")
                 .auto_shrink([false, false])
                 .show_rows(ui, 54.0, v.queue.len(), |ui, row_range| {
@@ -4968,7 +4987,7 @@ pub fn render_settings(ui: &mut Ui, v: &mut ViewCtx<'_>, intents: &mut Vec<UiInt
     });
     ui.add_space(16.0);
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match *v.settings_subtab {
+    ScrollArea::vertical().drag_to_scroll(false).auto_shrink([false, false]).show(ui, |ui| match *v.settings_subtab {
         SettingsSubTab::Account => {
             Frame::new()
                 .fill(BG_SURFACE)

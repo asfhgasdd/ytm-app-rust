@@ -22,9 +22,10 @@ use crate::tray::{TrayEvent, TrayManager};
 use crate::video::VideoEngine;
 use crate::ui::icons::{draw_ytm_logo, icon_button, paint_icon, Icon};
 use crate::ui::theme::{
-    accent_color, apply_accent_visuals, configure_egui, draw_thumb, paint_blurred_cover_backdrop,
-    skeleton_circle, skeleton_rect, skeleton_shimmer_color, BG_CANVAS, BG_PLAYER, BG_SEARCH,
-    BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, GREEN_OFFLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    accent_color, apply_accent_visuals, apply_hover_pointer_cursor, configure_egui, draw_thumb,
+    paint_blurred_cover_backdrop, skeleton_circle, skeleton_rect, skeleton_shimmer_color,
+    BG_CANVAS, BG_PLAYER, BG_SEARCH, BG_SIDEBAR, BG_SURFACE, BORDER_SUBTLE, GREEN_OFFLINE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::views::{
     render_artist, render_downloads, render_explore, render_home, render_library,
@@ -183,6 +184,7 @@ struct YtmApp {
     video_stream_bundle: Option<VideoStreamBundle>,
     video_quality_menu_open: bool,
     video_last_pointer_move: Instant,
+    awaiting_video_first_frame: Option<Instant>,
     queue_source_label: String,
     artist_loading: bool,
     artist_detail: Option<ArtistDetail>,
@@ -365,6 +367,7 @@ impl YtmApp {
             video_stream_bundle: None,
             video_quality_menu_open: false,
             video_last_pointer_move: Instant::now(),
+            awaiting_video_first_frame: None,
             queue_source_label: "Queue".to_string(),
             artist_loading: false,
             artist_detail: None,
@@ -747,6 +750,9 @@ impl YtmApp {
     fn stop_video_playback(&mut self) {
         if self.video_fullscreen {
             self.set_video_fullscreen(false);
+        }
+        if self.awaiting_video_first_frame.take().is_some() {
+            self.audio.play();
         }
         self.video_request_counter += 1;
         self.video_loading = false;
@@ -1524,6 +1530,10 @@ impl YtmApp {
                     self.loading_started_at = None;
                     match result {
                         Ok(stream) => {
+                            let wait_for_video = self.player_overlay_open
+                                && self.video_mode
+                                && !self.settings.offline_mode
+                                && self.video.current_texture().is_none();
                             let gen = self.audio.load_and_play(
                                 AudioSourceSpec::HttpStream {
                                     url: stream.url,
@@ -1533,9 +1543,14 @@ impl YtmApp {
                                     duration_ms: stream.duration_ms,
                                     loudness_db: stream.loudness_db,
                                 },
-                                true,
+                                !wait_for_video,
                             );
                             self.current_generation = gen;
+                            if wait_for_video {
+                                self.awaiting_video_first_frame = Some(Instant::now());
+                            } else {
+                                self.awaiting_video_first_frame = None;
+                            }
                             if let Some(sec) = resume_at_secs {
                                 self.pending_seek_after_load = Some((gen, sec));
                             }
@@ -1571,6 +1586,9 @@ impl YtmApp {
                             log::warn!("Video stream unavailable for {video_id}: {e}");
                             self.video_active_for_id = None;
                             self.video_stream_bundle = None;
+                            if self.awaiting_video_first_frame.take().is_some() {
+                                self.audio.play();
+                            }
                             self.show_toast("Music video unavailable for this track");
                         }
                     }
@@ -1768,7 +1786,17 @@ impl YtmApp {
             let pos_ms = (self.audio.position_secs().max(0.0) * 1000.0) as u64;
             self.video.sync_audio_clock(pos_ms, self.audio.is_playing());
             if self.video.poll_texture(&self.egui_ctx) {
+                if self.awaiting_video_first_frame.take().is_some() {
+                    // Frame #1 is ready on screen — start audio on the exact same millisecond!
+                    self.audio.play();
+                }
                 self.needs_repaint = true;
+            }
+        }
+        if let Some(started) = self.awaiting_video_first_frame {
+            if started.elapsed() >= Duration::from_secs(4) || (!self.video.is_active() && !self.video_loading) {
+                self.awaiting_video_first_frame = None;
+                self.audio.play();
             }
         }
 
@@ -2886,6 +2914,7 @@ impl YtmApp {
                             }
                         }
                     });
+                apply_hover_pointer_cursor(ctx);
                 return;
             }
 
@@ -3648,7 +3677,10 @@ impl YtmApp {
                         });
                         ui.add_space(12.0);
 
-                        egui::ScrollArea::vertical().id_salt("sidebar_playlists").show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_playlists")
+                            .drag_to_scroll(false)
+                            .show(ui, |ui| {
                             let dl_tracks = self.offline.list_tracks();
                             let dl_count = dl_tracks.len();
                             let dl_pl_count = self.offline.list_playlists().len();
@@ -4774,6 +4806,9 @@ impl YtmApp {
                     }
                 }
             }
+
+            // Automatically switch OS cursor to PointingHand over ANY clickable widget
+            apply_hover_pointer_cursor(ctx);
         });
 
         if let Some(rem) = remove_recent_search {
@@ -4980,7 +5015,7 @@ impl ApplicationHandler for YtmApp {
 
         let consumed = if let (Some(win), Some(ew)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
             let resp = ew.on_window_event(win, &event);
-            if resp.repaint {
+            if resp.repaint || matches!(event, WindowEvent::CursorMoved { .. }) {
                 self.needs_repaint = true;
                 // Trigger immediate redraw on wheel scroll / interaction paced to display Hz
                 if matches!(event, WindowEvent::MouseWheel { .. })
@@ -5118,11 +5153,12 @@ impl ApplicationHandler for YtmApp {
             || (self.player_overlay_open && (self.lyrics_loading || self.related_loading))
             || (self.search_dropdown_open && self.search_suggest_loading);
 
+        let elapsed = self.last_render.elapsed();
+        let egui_due = self
+            .next_egui_repaint
+            .map(|t| Instant::now() >= t)
+            .unwrap_or(false);
         if self.window_visible {
-            let egui_due = self
-                .next_egui_repaint
-                .map(|t| Instant::now() >= t)
-                .unwrap_or(false);
             let interval = if has_skeleton {
                 Duration::from_millis(33)
             } else if is_playing {
@@ -5130,10 +5166,11 @@ impl ApplicationHandler for YtmApp {
             } else {
                 Duration::from_millis(1000)
             };
+            let frame_ready = elapsed + Duration::from_millis(1) >= self.display_frame_interval;
 
             if self.needs_repaint
-                || egui_due
-                || ((is_playing || has_skeleton) && self.last_render.elapsed() >= interval)
+                || (egui_due && frame_ready)
+                || ((is_playing || has_skeleton) && elapsed >= interval)
             {
                 if let Some(ref win) = self.window {
                     win.request_redraw();
@@ -5143,9 +5180,11 @@ impl ApplicationHandler for YtmApp {
 
         let is_video_playing =
             self.window_visible && self.player_overlay_open && self.video_mode && (self.video.is_active() || self.video_loading);
-        let wake_in = if self.needs_repaint || recently_interacting || is_video_playing {
-            // Pace strictly to monitor refresh rate (e.g., 4.1ms @ 240Hz, 6.0ms @ 165Hz, 6.9ms @ 144Hz, 16.6ms @ 60Hz)
+        let wake_in = if self.needs_repaint || recently_interacting || is_video_playing || egui_due {
+            // Pace strictly to monitor refresh rate without double-sleeping on early wakeups
             self.display_frame_interval
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1))
         } else if let Some(next_t) = self.next_egui_repaint {
             next_t
                 .saturating_duration_since(Instant::now())

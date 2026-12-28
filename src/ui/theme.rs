@@ -52,6 +52,7 @@ pub fn apply_accent_visuals(ctx: &Context, accent: AccentTheme) {
     let mut style = Style::default();
     let mut v = Visuals::dark();
     v.dark_mode = true;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.panel_fill = BG_CANVAS;
     v.window_fill = BG_SURFACE;
     v.extreme_bg_color = Color32::from_rgb(18, 18, 18);
@@ -88,9 +89,62 @@ pub fn apply_accent_visuals(ctx: &Context, accent: AccentTheme) {
     v.widgets.open.corner_radius = CornerRadius::same(12);
 
     style.visuals = v;
+    style.interaction.selectable_labels = false;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 8.0;
+    scroll.handle_min_length = 40.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll = scroll;
     ctx.set_style(style);
+
+    let scroll_speed = native_windows_wheel_scroll_px();
+    ctx.options_mut(|o| {
+        o.line_scroll_speed = scroll_speed;
+    });
+}
+
+fn native_windows_wheel_scroll_px() -> f32 {
+    #[cfg(windows)]
+    {
+        let mut lines: u32 = 3;
+        let ok = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETWHEELSCROLLLINES,
+                0,
+                &mut lines as *mut u32 as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        if ok != 0 {
+            if lines == u32::MAX {
+                return 420.0;
+            }
+            return (lines.clamp(1, 20) as f32) * 38.0;
+        }
+    }
+    114.0
+}
+
+/// Automatically switches the OS cursor to `PointingHand` whenever the pointer hovers ANY enabled
+/// clickable widget in the app (custom-painted cards, rows, thumbnails, icons, clickable labels),
+/// while preserving text I-beam, resize cursors, and Default cursor over empty ScrollArea canvas!
+pub fn apply_hover_pointer_cursor(ctx: &Context) {
+    let cur_icon = ctx.output(|o| o.cursor_icon);
+    if cur_icon == egui::CursorIcon::Default {
+        let hovered_ids: Vec<egui::Id> =
+            ctx.interaction_snapshot(|snap| snap.hovered.iter().copied().collect());
+        let hovering_clickable = hovered_ids.into_iter().any(|id| {
+            ctx.read_response(id)
+                .map(|r| r.sense.senses_click() && r.enabled())
+                .unwrap_or(false)
+        });
+        if hovering_clickable {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
 }
 
 /// Paint the actual blurred album/playlist cover art itself behind Playlist / Now Playing
@@ -671,4 +725,68 @@ pub fn render_track_row(
         });
 
     action
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_cursor_activates_for_all_clickable_widgets_and_preserves_text_and_default() {
+        let ctx = Context::default();
+        configure_egui(&ctx, AccentTheme::YouTubeRed);
+
+        let mut text = String::from("hello");
+        let run_at = |pt: egui::Pos2, t: f64, txt: &mut String| -> egui::CursorIcon {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(600.0, 400.0),
+                )),
+                time: Some(t),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pt));
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let _ = ui.allocate_exact_size(egui::vec2(160.0, 90.0), Sense::click());
+                        let _ = ui.add(egui::Label::new("Clickable Track").sense(Sense::click()));
+                        let _ = ui.add(egui::TextEdit::singleline(txt).desired_width(180.0));
+                        ui.allocate_space(egui::vec2(500.0, 200.0));
+                    });
+                });
+                apply_hover_pointer_cursor(ctx);
+            });
+            out.platform_output.cursor_icon
+        };
+
+        let _ = run_at(egui::pos2(50.0, 40.0), 1.0, &mut text);
+        assert_eq!(
+            run_at(egui::pos2(50.0, 40.0), 2.0, &mut text),
+            egui::CursorIcon::PointingHand,
+            "Hovering clickable region inside ScrollArea MUST show PointingHand"
+        );
+
+        let _ = run_at(egui::pos2(40.0, 112.0), 3.0, &mut text);
+        assert_eq!(
+            run_at(egui::pos2(40.0, 112.0), 4.0, &mut text),
+            egui::CursorIcon::PointingHand,
+            "Hovering clickable label MUST show PointingHand"
+        );
+
+        let _ = run_at(egui::pos2(50.0, 140.0), 5.0, &mut text);
+        assert_eq!(
+            run_at(egui::pos2(50.0, 140.0), 6.0, &mut text),
+            egui::CursorIcon::Text,
+            "Hovering TextEdit MUST preserve I-beam Text cursor"
+        );
+
+        let _ = run_at(egui::pos2(500.0, 350.0), 7.0, &mut text);
+        assert_eq!(
+            run_at(egui::pos2(500.0, 350.0), 8.0, &mut text),
+            egui::CursorIcon::Default,
+            "Hovering empty ScrollArea canvas MUST stay Default cursor"
+        );
+    }
 }
