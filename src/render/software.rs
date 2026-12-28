@@ -5,9 +5,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 enum TexturePixels {
-    /// 4-byte premultiplied sRGBA pixels (album covers, avatars, backdrops).
+    /// Zero-copy shared `Arc<ColorImage>` (video frames, album covers, avatars — zero per-frame alloc/copy!).
     Rgba {
-        pixels: Vec<[u8; 4]>,
+        image: Arc<egui::ColorImage>,
         all_opaque: bool,
     },
     /// 1-byte coverage alpha mask (egui font atlas — 75% less RAM & 4x better CPU cache locality!).
@@ -25,22 +25,21 @@ impl SoftwareTexture {
         match data {
             ImageData::Color(color_img) => {
                 let [w, h] = color_img.size;
-                let mut all_opaque = true;
-                let pixels: Vec<[u8; 4]> = color_img
-                    .pixels
-                    .iter()
-                    .map(|c| {
-                        let arr = c.to_array();
-                        if arr[3] != 255 {
-                            all_opaque = false;
-                        }
-                        arr
-                    })
-                    .collect();
+                let len = color_img.pixels.len();
+                let all_opaque = if len > 65_536 {
+                    let step = (len / 256).max(1);
+                    color_img.pixels.iter().step_by(step).all(|c| c.a() == 255)
+                        && color_img.pixels[len - 1].a() == 255
+                } else {
+                    color_img.pixels.iter().all(|c| c.a() == 255)
+                };
                 Self {
                     width: w,
                     height: h,
-                    pixels: TexturePixels::Rgba { pixels, all_opaque },
+                    pixels: TexturePixels::Rgba {
+                        image: Arc::clone(color_img),
+                        all_opaque,
+                    },
                 }
             }
             ImageData::Font(font_img) => {
@@ -61,17 +60,19 @@ impl SoftwareTexture {
         match (&mut self.pixels, sub.pixels) {
             (
                 TexturePixels::Rgba {
-                    pixels: dst,
+                    image: dst_arc,
                     all_opaque: dst_opaque,
                 },
                 TexturePixels::Rgba {
-                    pixels: src,
+                    image: src_arc,
                     all_opaque: src_opaque,
                 },
             ) => {
                 if !src_opaque {
                     *dst_opaque = false;
                 }
+                let dst = &mut Arc::make_mut(dst_arc).pixels;
+                let src = &src_arc.pixels;
                 for y in 0..sub.height {
                     let dy = oy + y;
                     if dy >= self.height {
@@ -106,7 +107,7 @@ impl SoftwareTexture {
     #[inline(always)]
     fn pixel_at(&self, idx: usize) -> [u8; 4] {
         match &self.pixels {
-            TexturePixels::Rgba { pixels, .. } => pixels[idx],
+            TexturePixels::Rgba { image, .. } => image.pixels[idx].to_array(),
             TexturePixels::Alpha(v) => {
                 let a = v[idx];
                 [a, a, a, a]
@@ -737,16 +738,35 @@ fn blit_textured_rect(
         }
     }
 
-    // Fast path 2: 16.16 fixed-point opaque bilinear blit (blurred backdrops & album covers!)
-    // Precomputes vertical row interpolation outside the x-loop -> ~15x faster than per-pixel floats!
+    // Fast path 2: Zero-copy opaque blit (direct 1:1 fast copy for video frames,
+    // 16.16 fixed-point bilinear for scaled thumbnails & backdrops!)
     if !is_font_atlas && color == [255, 255, 255, 255] {
         if let TexturePixels::Rgba {
-            pixels,
+            image,
             all_opaque: true,
         } = &tex.pixels
         {
+            let pixels = &image.pixels;
             let tw = tex.width;
             let th = tex.height;
+            let is_1to1 = ((du * tw as f32) - 1.0).abs() < 0.015
+                && ((dv * th as f32) - 1.0).abs() < 0.015;
+            if is_1to1 {
+                let base_tx = ((u0 + (ix0 as f32 + 0.5 - x0) * du) * tw as f32).floor() as isize;
+                let base_ty = ((v0 + (iy0 as f32 + 0.5 - y0) * dv) * th as f32).floor() as isize;
+                for y in iy0..iy1 {
+                    let ty = (base_ty + (y - iy0) as isize).clamp(0, (th - 1) as isize) as usize;
+                    let src_row = &pixels[ty * tw..(ty + 1) * tw];
+                    let fb_row = &mut fb_band[(y - band_y0) as usize * fb_width..];
+                    for x in ix0..ix1 {
+                        let tx = (base_tx + (x - ix0) as isize).clamp(0, (tw - 1) as isize) as usize;
+                        let c = src_row[tx];
+                        fb_row[x as usize] = pack_rgb(c.r(), c.g(), c.b());
+                    }
+                }
+                return;
+            }
+
             let max_x_fp = ((tw - 1) as i64) << 16;
             let fx_start = ((u0 + (ix0 as f32 + 0.5 - x0) * du) * tw as f32 - 0.5) * 65536.0;
             let dfx = (du * tw as f32) * 65536.0;
@@ -773,10 +793,10 @@ fn blit_textured_rect(
                     let wx = ((cfp >> 8) & 0xFF) as u32;
                     let iwx = 256 - wx;
 
-                    let p00 = row0[tx0];
-                    let p10 = row0[tx1];
-                    let p01 = row1[tx0];
-                    let p11 = row1[tx1];
+                    let p00 = row0[tx0].to_array();
+                    let p10 = row0[tx1].to_array();
+                    let p01 = row1[tx0].to_array();
+                    let p11 = row1[tx1].to_array();
 
                     let w00 = iwx * iwy;
                     let w10 = wx * iwy;

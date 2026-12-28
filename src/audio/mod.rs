@@ -331,57 +331,66 @@ fn open_cpal_stream(shared: &Arc<SharedAudioState>) -> Option<cpal::Stream> {
                 None,
             )
             .ok()?,
-        cpal::SampleFormat::I16 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0.0_f32; data.len()];
-                    fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
-                    for (dst, src) in data.iter_mut().zip(tmp.iter()) {
-                        *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    }
-                },
-                move |err| {
-                    log::error!("cpal output stream error (will auto-reopen): {err}");
-                    shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
-                },
-                None,
-            )
-            .ok()?,
-        cpal::SampleFormat::I32 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [i32], _| {
-                    let mut tmp = vec![0.0_f32; data.len()];
-                    fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
-                    for (dst, src) in data.iter_mut().zip(tmp.iter()) {
-                        *dst = (src.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
-                    }
-                },
-                move |err| {
-                    log::error!("cpal output stream error (will auto-reopen): {err}");
-                    shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
-                },
-                None,
-            )
-            .ok()?,
-        cpal::SampleFormat::U16 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    let mut tmp = vec![0.0_f32; data.len()];
-                    fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
-                    for (dst, src) in data.iter_mut().zip(tmp.iter()) {
-                        *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                    }
-                },
-                move |err| {
-                    log::error!("cpal output stream error (will auto-reopen): {err}");
-                    shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
-                },
-                None,
-            )
-            .ok()?,
+        cpal::SampleFormat::I16 => {
+            let mut tmp = Vec::<f32>::with_capacity(4096);
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        tmp.resize(data.len(), 0.0);
+                        fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
+                        for (dst, src) in data.iter_mut().zip(tmp.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        }
+                    },
+                    move |err| {
+                        log::error!("cpal output stream error (will auto-reopen): {err}");
+                        shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
+                    },
+                    None,
+                )
+                .ok()?
+        }
+        cpal::SampleFormat::I32 => {
+            let mut tmp = Vec::<f32>::with_capacity(4096);
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i32], _| {
+                        tmp.resize(data.len(), 0.0);
+                        fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
+                        for (dst, src) in data.iter_mut().zip(tmp.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                        }
+                    },
+                    move |err| {
+                        log::error!("cpal output stream error (will auto-reopen): {err}");
+                        shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
+                    },
+                    None,
+                )
+                .ok()?
+        }
+        cpal::SampleFormat::U16 => {
+            let mut tmp = Vec::<f32>::with_capacity(4096);
+            device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [u16], _| {
+                        tmp.resize(data.len(), 0.0);
+                        fill_output_f32(&mut tmp, &shared_cb, out_channels, out_rate);
+                        for (dst, src) in data.iter_mut().zip(tmp.iter()) {
+                            *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                        }
+                    },
+                    move |err| {
+                        log::error!("cpal output stream error (will auto-reopen): {err}");
+                        shared_err.stream_needs_reopen.store(true, Ordering::SeqCst);
+                    },
+                    None,
+                )
+                .ok()?
+        }
         other => {
             log::error!("Unsupported audio output sample format: {other:?}");
             return None;

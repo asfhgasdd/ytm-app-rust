@@ -75,9 +75,9 @@ impl HttpRangeMediaSource {
             user_agent,
             known_len,
             cancel,
-            1024 * 1024,
-            10,
-            3,
+            256 * 1024,
+            32,
+            8,
         )
     }
 

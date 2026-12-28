@@ -263,6 +263,7 @@ fn video_worker_loop(
 ) {
     let mut active: Option<ActiveBackend> = None;
     let mut last_seek_at = Instant::now() - Duration::from_secs(5);
+    let mut last_published_at = Instant::now();
 
     loop {
         let cmd_opt = if active.is_none() {
@@ -352,9 +353,13 @@ fn video_worker_loop(
             continue;
         }
 
-        // Resync if user scrubbed or video drifted >1.5s from audio clock
-        if cur_audio_ms.abs_diff(backend.last_pts_ms()) > 1_500
-            && last_seek_at.elapsed() >= Duration::from_millis(750)
+        // YouTube DASH GOPs are ~5.12s: only trigger a forward seek on a genuine >6.5s user jump
+        // (with a 2.5s cooldown) so seeking to a 5s keyframe NEVER traps the decoder in an infinite
+        // seek-to-keyframe freeze loop while audio continues!
+        let backward_seek = cur_audio_ms + 300 < backend.last_pts_ms();
+        let forward_jump = cur_audio_ms > backend.last_pts_ms() + 6_500;
+        if (backward_seek && last_seek_at.elapsed() >= Duration::from_millis(350))
+            || (forward_jump && last_seek_at.elapsed() >= Duration::from_millis(2_500))
         {
             last_seek_at = Instant::now();
             let _ = seek_backend(backend, cur_audio_ms);
@@ -395,10 +400,15 @@ fn video_worker_loop(
                 }
                 let frame = queued_frame.take().unwrap();
                 *last_pts_ms = frame.pts_ms;
-                // If we fell slightly behind (>90ms), skip uploading this frame and advance to catch up
-                if now_audio_ms > frame.pts_ms + 90 && !decoder.eof {
+                // If we fell slightly behind (>90ms), skip uploading this frame to catch up,
+                // but ALWAYS publish at least every 140ms so video never appears frozen!
+                if now_audio_ms > frame.pts_ms + 90
+                    && !decoder.eof
+                    && last_published_at.elapsed() < Duration::from_millis(140)
+                {
                     continue;
                 }
+                last_published_at = Instant::now();
                 *frame_seq += 1;
                 *latest_frame.lock() = Some(PendingFrame {
                     image: frame.image,
